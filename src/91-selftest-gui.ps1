@@ -234,6 +234,39 @@ class GuiSelfTest {
         [SelfTest]::Check('a demo changes nothing', (-not $o.ChangesSystem()), '')
         $o.Demo = ''
 
+        # what is on this PC shapes the question
+        [SelfTest]::Lacks('the summary has no double brackets', $o.Summary(), ') (')
+        [SelfTest]::Has('...the data it downloads', $o.Confirmation(), 'about 3 GB')
+        $o.OpenApps = [string[]]@('Word', 'Excel')
+        [SelfTest]::Has('open apps are named before they are closed', $o.Confirmation(), 'Open now: Word, Excel')
+        $o.OpenApps = [string[]]@()
+        $o.AutoProduct = '2021-Home'
+        $o.AutoSource = 'installed'
+        $o.Installed = [string[]]@('HomeStudent2021Retail', 'VisioPro2021Retail')
+        [SelfTest]::Eq('"Choose for me" is the Office on this PC', $o.ProductLabel(), [Catalog]::Find('2021-Home').Label)
+        [SelfTest]::Lacks('...so nothing is said about replacing it', $o.Confirmation(), 'replaced by')
+        [SelfTest]::Has('Visio on this PC is mentioned', $o.Confirmation(), 'Tick Visio')
+        $o.AddOns = [string[]]@('Visio')
+        [SelfTest]::Lacks('...not when Visio is ticked', $o.Confirmation(), 'Tick Visio')
+        $o.AddOns = [string[]]@()
+        $o.Product = 'M365-Home'
+        [SelfTest]::Has('replacing a bought Office with a subscription is pointed out', $o.Confirmation(), 'replaced by')
+        $o.Action = 'Clean'
+        [SelfTest]::Has('Remove says Visio goes too', $o.Confirmation(), 'Visio is on this PC and is removed too.')
+        [SelfTest]::Lacks('...and nothing about downloading', $o.Confirmation(), 'about 3 GB')
+        $o.Action = 'Diagnose'
+        [SelfTest]::Eq('a check warns about nothing', $o.Warnings().Length, 0)
+        $o = [LaunchOptions]::new()
+        [SelfTest]::Eq('"Same as Windows" means MatchOS', [WpfView]::LanguageId(' Same as Windows '), 'MatchOS')
+        [SelfTest]::Eq('...a typed id stays as it is', [WpfView]::LanguageId('fr-fr'), 'fr-fr')
+        [SelfTest]::Has('the list says when nothing is known', [WpfView]::AutoLabel([OwnedOffice]::new()), 'Microsoft 365')
+        $own = [OwnedOffice]::new()
+        $own.Installed = [string[]]@('HomeBusiness2024Retail')
+        [SelfTest]::Has('the list names the Office on this PC', [WpfView]::AutoLabel($own), 'Office Home & Business 2024, the Office on this PC')
+        $own.Installed = [string[]]@()
+        $own.Removed = [string[]]@('HomeBusiness2024Retail')
+        [SelfTest]::Has('...or the one OfficeRescue removed', [WpfView]::AutoLabel($own), ', the Office this PC had')
+
         $o.Apps = [string[]]@()
         [SelfTest]::Eq('no apps chosen is a problem', $o.Problems().Length, 1)
         $o.Product = '2024-Word'

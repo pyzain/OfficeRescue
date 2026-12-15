@@ -353,6 +353,188 @@ class FsUtil {
     }
 }
 
+# The work folder holds the Microsoft programs that OfficeRescue downloads and runs as administrator, so
+# only administrators may be able to change it. Any account can create folders in ProgramData (and in the
+# root of a drive), so a folder that already exists is only used when its owner and its permissions show
+# that no other account can change it. Otherwise it is moved aside and a new one is made.
+class WorkFolder {
+    # Administrators, SYSTEM, TrustedInstaller, and the account OfficeRescue itself runs as.
+    static [string[]] TrustedSids([string]$self) {
+        $l = [System.Collections.Generic.List[string]]::new()
+        foreach ($s in @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')) { $l.Add($s) }
+        if (-not [string]::IsNullOrEmpty($self)) { $l.Add($self) }
+        return $l.ToArray()
+    }
+
+    # Rights that let an account add, replace or delete files, or change the permissions: write and append
+    # data, extended and plain attributes, delete child, delete, change permissions, take ownership, and the
+    # generic write / all bits that inherited entries can carry.
+    static [long] WriteMask() { return [long]0x500D0156 }
+
+    # The decision itself, kept free of Windows calls so the self-test can check it anywhere.
+    # $aces holds 'Allow;S-1-...;rights' or 'Deny;S-1-...;rights' strings. Returns '' when only trusted
+    # accounts own the item and can change it, otherwise the reason in plain words.
+    static [string] Problem([string]$owner, [string[]]$aces, [bool]$isLink, [string[]]$trusted) {
+        if ($isLink) { return 'it is a link to another place' }
+        if ([string]::IsNullOrEmpty($owner)) { return 'its owner could not be read' }
+        if ($trusted -notcontains $owner) { return ('it belongs to another account (' + $owner + ')') }
+        foreach ($a in $aces) {
+            $p = ([string]$a).Split([char]';')
+            if ($p.Length -ne 3) { return 'its permissions could not be read' }
+            if ($p[0] -ne 'Allow') { continue }
+            $rights = [long]0
+            if (-not [long]::TryParse($p[2], [ref]$rights)) { return 'its permissions could not be read' }
+            if (($rights -band [WorkFolder]::WriteMask()) -eq 0) { continue }
+            if ($trusted -notcontains $p[1]) { return ('another account can change it (' + $p[1] + ')') }
+        }
+        return ''
+    }
+
+    # True when this process runs with administrator rights (checked by SID, so any Windows language works).
+    static [bool] IsAdmin() {
+        $ok = $false
+        try {
+            $wi = 'System.Security.Principal.WindowsIdentity' -as [type]
+            $wp = 'System.Security.Principal.WindowsPrincipal' -as [type]
+            $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
+            if ($null -ne $wi -and $null -ne $wp -and $null -ne $sidType) {
+                $principal = New-Object -TypeName $wp.FullName -ArgumentList $wi::GetCurrent()
+                $ok = [bool]$principal.IsInRole((New-Object -TypeName $sidType.FullName -ArgumentList 'S-1-5-32-544'))
+            }
+        }
+        catch { $ok = $false }
+        return $ok
+    }
+
+    static [string] CurrentSid() {
+        $sid = ''
+        try {
+            $wi = 'System.Security.Principal.WindowsIdentity' -as [type]
+            if ($null -ne $wi) { $sid = [string]$wi::GetCurrent().User.Value }
+        }
+        catch { $sid = '' }
+        return $sid
+    }
+
+    # Owner, access entries and link flag of a file or folder (Windows only).
+    static [hashtable] Read([string]$path) {
+        $res = @{ Owner = ''; Aces = [string[]]@(); IsLink = $false; Error = '' }
+        try {
+            $res.IsLink = (([System.IO.File]::GetAttributes($path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+            $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+            $res.Owner = [string]$acl.GetOwner($sidType).Value
+            $l = [System.Collections.Generic.List[string]]::new()
+            foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {
+                $bits = [long][int]$r.FileSystemRights
+                if ($bits -lt 0) { $bits += 4294967296 }
+                $l.Add([string]$r.AccessControlType + ';' + [string]$r.IdentityReference.Value + ';' + [string]$bits)
+            }
+            $res.Aces = $l.ToArray()
+        }
+        catch { $res.Error = $_.Exception.Message }
+        return $res
+    }
+
+    # '' when the folder is safe to use. The folder itself must be owned and changeable only by trusted
+    # accounts. What is directly inside must be owned by them and must not be a link; anything someone else
+    # put there while the folder was still open to them would show up as owned by that account.
+    static [string] Check([string]$root, [string[]]$trusted) {
+        if (-not [System.IO.Directory]::Exists($root)) { return 'it is not a folder' }
+        $top = [WorkFolder]::Read($root)
+        if ($top.Error) { return ('its permissions could not be read: ' + $top.Error) }
+        $why = [WorkFolder]::Problem($top.Owner, $top.Aces, $top.IsLink, $trusted)
+        if ($why) { return $why }
+        $entries = [string[]]@()
+        try { $entries = [System.IO.Directory]::GetFileSystemEntries($root) }
+        catch { return ('it could not be listed: ' + $_.Exception.Message) }
+        if ($entries.Length -gt 500) { return 'it holds too many items to check' }
+        foreach ($e in $entries) {
+            $s = [WorkFolder]::Read($e)
+            if ($s.Error) { return ([System.IO.Path]::GetFileName($e) + ': its permissions could not be read') }
+            $why = [WorkFolder]::Problem($s.Owner, [string[]]@(), $s.IsLink, $trusted)
+            if ($why) { return ([System.IO.Path]::GetFileName($e) + ': ' + $why) }
+        }
+        return ''
+    }
+
+    # Makes the folder with a protected permission list (full control for Administrators and SYSTEM, nothing
+    # inherited), so no other account can put anything in it, not even for a moment. Returns '' or the error.
+    # If the folder appeared in the meantime nothing is changed here; the caller checks it again.
+    static [string] CreateSecure([string]$path) {
+        try {
+            $secType = 'System.Security.AccessControl.DirectorySecurity' -as [type]
+            $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
+            $ruleType = 'System.Security.AccessControl.FileSystemAccessRule' -as [type]
+            if ($null -ne $secType -and $null -ne $sidType -and $null -ne $ruleType) {
+                $sec = New-Object -TypeName $secType.FullName
+                $sec.SetAccessRuleProtection($true, $false)
+                foreach ($s in @('S-1-5-32-544', 'S-1-5-18')) {
+                    $id = New-Object -TypeName $sidType.FullName -ArgumentList $s
+                    $rule = New-Object -TypeName $ruleType.FullName -ArgumentList @($id, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+                    $sec.AddAccessRule($rule)
+                }
+                $m = [System.IO.Directory].GetMethod('CreateDirectory', [type[]]@([string], $secType))
+                if ($null -ne $m) {
+                    [void]$m.Invoke($null, [object[]]@($path, $sec))
+                    return ''
+                }
+                $ext = 'System.IO.FileSystemAclExtensions' -as [type]
+                if ($null -ne $ext) {
+                    $ext::Create([System.IO.DirectoryInfo]::new($path), $sec)
+                    return ''
+                }
+            }
+            # last resort: an ordinary folder, closed to other accounts straight away (Check finds anything
+            # that slipped in before that)
+            [void][System.IO.Directory]::CreateDirectory($path)
+            if (-not [FsUtil]::SecureDir($path)) { return 'its permissions could not be set' }
+        }
+        catch { return $_.Exception.Message }
+        return ''
+    }
+
+    # Returns @{ Path; Problem; Notes }. Path is the folder to use (it changes only when an unsafe folder
+    # could not be moved aside); Problem is '' when Path is safe for running downloaded programs.
+    static [hashtable] Prepare([string]$path) {
+        $notes = [System.Collections.Generic.List[string]]::new()
+        $res = @{ Path = $path; Problem = ''; Notes = $notes }
+        $trusted = [WorkFolder]::TrustedSids([WorkFolder]::CurrentSid())
+        $exists = ([System.IO.Directory]::Exists($path) -or [System.IO.File]::Exists($path))
+        if ($exists) {
+            $why = [WorkFolder]::Check($path, $trusted)
+            if ($why.Length -eq 0) { return $res }
+            $aside = $path.TrimEnd([char]'\') + '.untrusted-' + [Fmt]::Stamp() + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+            try {
+                if ([System.IO.Directory]::Exists($path)) { [System.IO.Directory]::Move($path, $aside) }
+                else { [System.IO.File]::Move($path, $aside) }
+                $notes.Add('The work folder ' + $path + ' was not safe (' + $why + '). It was moved to ' + $aside + ' and a new one was made.')
+            }
+            catch {
+                $fresh = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($path.TrimEnd([char]'\')), 'OfficeRescue-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                $notes.Add('The work folder ' + $path + ' was not safe (' + $why + ') and could not be moved (' + $_.Exception.Message + '). Using ' + $fresh + ' instead.')
+                $path = $fresh
+                $res.Path = $fresh
+            }
+        }
+        $err = [WorkFolder]::CreateSecure($path)
+        if ($err.Length -eq 0) { $err = [WorkFolder]::Check($path, $trusted) }
+        if ($err.Length -gt 0) {
+            # someone may have made the folder again in the meantime: one more try under a name nobody can guess
+            $fresh = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($path.TrimEnd([char]'\')), 'OfficeRescue-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $err2 = [WorkFolder]::CreateSecure($fresh)
+            if ($err2.Length -eq 0) { $err2 = [WorkFolder]::Check($fresh, $trusted) }
+            if ($err2.Length -eq 0) {
+                $notes.Add('The work folder ' + $path + ' could not be used (' + $err + '). Using ' + $fresh + ' instead.')
+                $res.Path = $fresh
+                return $res
+            }
+            $res.Problem = ('OfficeRescue could not make a work folder that only administrators can change (' + $path + ': ' + $err + ').')
+        }
+        return $res
+    }
+}
+
 class NetUtil {
     static [string] $LastError = ''
 

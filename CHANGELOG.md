@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.2
+
+Security
+- The work folder in ProgramData is checked before OfficeRescue uses it. Any account on the PC may create folders in ProgramData, so someone without administrator rights could make `C:\ProgramData\OfficeRescue` before OfficeRescue first runs there and place files that Microsoft's setup would then load with administrator rights. A folder that another account owns or can change, or that holds a link or something another account owns, is now moved aside and a new one is made with a protected permission list from the start. If no safe folder can be made, nothing that removes or installs Office starts.
+
+Fixed
+- **Choose for me** always meant Microsoft 365. Someone who had bought Office 2021 or 2024 once and pressed **Fix Office** got a subscription product their licence does not activate. It now installs the Office the PC has (or had, before OfficeRescue removed it, also across a restart), and Microsoft 365 only when nothing is known. The product list says which one it is.
+- **Install Office** next to a 32-bit Office chose 64-bit, which Microsoft's installer refuses. A Click-to-Run Office that is still installed now decides the bitness when you leave **Version** on "Choose for me", and a conflicting choice of your own stops at once with an explanation instead of after the download.
+- The Excel check skipped worksheets larger than 400 MB without saying so, and then reported too old a minimum edition. Worksheets are now read in pieces with a limit, every formula is counted once, and a result that had to stop early says so.
+- A language code that the window accepted could be dropped by the engine without a word. Both now accept the same codes, and the engine says when it leaves something out.
+
+Changed
+- Before it starts, the window names the Office programs that are open (they are closed, so unsaved work in them is lost), says when Visio or Project would be removed too, warns when a bought Office is about to be replaced by a subscription, and mentions the download of about 3 GB.
+- Messages name the apps as people know them (Word, not WINWORD).
+- The language box says "Same as Windows" instead of "MatchOS".
+- `SECURITY.md` describes how OfficeRescue protects the PC and how to report a security problem.
+
 ## 2.0.1
 
 Fixed

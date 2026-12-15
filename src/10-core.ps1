@@ -424,6 +424,8 @@ class Ctx {
     [string] $ScriptDir = ''
     [string] $OutDir = ''
     [string] $WorkDir = ''
+    # set when no safe work folder could be made; nothing that runs downloaded programs may start then
+    [string] $WorkProblem = ''
     [string] $Stamp = ''
     [string] $Version = ''
     [string] $PSVer = ''

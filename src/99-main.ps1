@@ -70,21 +70,33 @@ class App {
         $ctx.Report = [Report]::new($ctx.Redactor)
         $needsWork = (@('SelfTest', 'ScanTemplate') -notcontains $ctx.Mode)
         $logPath = ''
+        $notes = [System.Collections.Generic.List[string]]::new()
         if ($needsWork) {
             $ctx.WorkDir = [App]::ResolveWorkDir($ctx, $workReq)
             try {
-                [void][FsUtil]::EnsureDir($ctx.WorkDir)
-                if ($ctx.IsAdmin) {
-                    if (-not [FsUtil]::SecureDir($ctx.WorkDir)) { [Ui]::Warn('Could not restrict the work folder to administrators.') }
+                if ($ctx.IsAdmin -and [EnvUtil]::OnWindows()) {
+                    # never trust a folder that another account could have prepared (see WorkFolder)
+                    $wf = [WorkFolder]::Prepare($ctx.WorkDir)
+                    $ctx.WorkDir = [string]$wf.Path
+                    $ctx.WorkProblem = [string]$wf.Problem
+                    foreach ($n in $wf.Notes) { $notes.Add([string]$n); [Ui]::Warn([string]$n) }
+                    if ($ctx.WorkProblem) { [Ui]::Warn($ctx.WorkProblem) }
                 }
-                $logs = [FsUtil]::EnsureDir([EnvUtil]::Join($ctx.WorkDir, 'logs'))
-                $logPath = [EnvUtil]::Join($logs, 'OfficeRescue-' + $ctx.Stamp + '.log')
+                else { [void][FsUtil]::EnsureDir($ctx.WorkDir) }
+                if (-not $ctx.WorkProblem) {
+                    $logs = [FsUtil]::EnsureDir([EnvUtil]::Join($ctx.WorkDir, 'logs'))
+                    $logPath = [EnvUtil]::Join($logs, 'OfficeRescue-' + $ctx.Stamp + '.log')
+                }
             }
-            catch { [Ui]::Warn('Work folder problem: ' + $_.Exception.Message) }
+            catch {
+                [Ui]::Warn('Work folder problem: ' + $_.Exception.Message)
+                if ($ctx.IsAdmin -and [EnvUtil]::OnWindows() -and -not $ctx.WorkProblem) { $ctx.WorkProblem = 'The work folder could not be prepared: ' + $_.Exception.Message }
+            }
             $ctx.OutDir = [App]::ResolveOutDir($ctx, $outReq)
         }
         $ctx.Log = [Logger]::new($logPath, $ctx.Redactor)
         $ctx.Log.Info('OfficeRescue ' + $ctx.Version + ', mode ' + $ctx.Mode + ', PowerShell ' + $ctx.PSVer + ', admin ' + [string]$ctx.IsAdmin)
+        foreach ($n in $notes) { $ctx.Log.Warn($n) }
     }
 
     static [void] NewReport([Ctx]$ctx) {
@@ -196,12 +208,15 @@ class App {
         return [int]$res.MaxRank
     }
 
-    static [string] ChooseProduct([int]$need) {
+    static [string] ChooseProduct([int]$need, [string]$suggested) {
         $all = [Catalog]::All()
         [Ui]::Head('Which Office do you want to install?')
         [Ui]::Info('Pick the product that matches the licence you will activate with (subscription or one-time purchase).')
         [Ui]::Info('This tool only installs. Excel 2019 and older have no XLOOKUP, dynamic arrays or LET.')
         if ($need -ge 0) { [Ui]::Info('The template needs ' + [FunctionTable]::LevelName($need) + ' or newer; products that qualify are marked with *.') }
+        $default = 1
+        for ($i = 0; $i -lt $all.Length; $i++) { if ($all[$i].Key -ieq $suggested) { $default = $i + 1 } }
+        if ($default -gt 1) { [Ui]::Info('This PC has (or had) ' + $all[$default - 1].Label + '. Press Enter to install it again, so the licence bought for it still works.') }
         for ($i = 0; $i -lt $all.Length; $i++) {
             $p = $all[$i]
             $mark = ' '
@@ -211,7 +226,7 @@ class App {
             elseif (-not $p.Verified) { $note = '  (id unverified)' }
             [Ui]::Line('  ' + $mark + '[' + ([string]($i + 1)).PadLeft(2) + '] ' + $p.Label + $note, 'White')
         }
-        $answer = [Ui]::Ask('Number, catalog key or ODT product id (Enter = 1)', '1')
+        $answer = [Ui]::Ask('Number, catalog key or ODT product id (Enter = ' + [string]$default + ')', [string]$default)
         if ($answer -match '^\d+$') {
             $n = [int]$answer
             if ($n -ge 1 -and $n -le $all.Length) { return [string]$all[$n - 1].Key }
@@ -232,10 +247,17 @@ class App {
         }
         $auto = ([string]::IsNullOrWhiteSpace($ctx.ProductKey) -or ($ctx.ProductKey -ieq 'Auto'))
         if ($auto) {
-            if ($ctx.Interactive -and (-not $ctx.Yes)) { $ctx.ProductKey = [App]::ChooseProduct($need) }
+            # "Choose for me" means the Office the person already owns, when OfficeRescue can tell which one it is
+            $owned = [OwnedOffice]::Read($ctx.WorkDir)
+            $pick = $owned.Choice()
+            if ($ctx.Interactive -and (-not $ctx.Yes)) { $ctx.ProductKey = [App]::ChooseProduct($need, $pick) }
             else {
-                $ctx.ProductKey = 'M365-Home'
-                [Ui]::Info('No product given: using the Microsoft 365 apps (M365-Home), which have every Excel function.')
+                $ctx.ProductKey = $pick
+                if ($owned.ChoiceSource()) {
+                    $label = [string]([Catalog]::Find($pick)).Label
+                    [Ui]::Info('No product given: installing ' + $label + ' again, the Office this PC has (or had), so the licence bought for it still works.')
+                }
+                else { [Ui]::Info('No product given: using the Microsoft 365 apps (M365-Home), which have every Excel function.') }
             }
         }
         if ($need -ge 0) {
@@ -515,6 +537,11 @@ class App {
         }
         [App]::PlanFor($ctx)
         $lock = $null
+        if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun) -and $ctx.WorkProblem) {
+            [Ui]::Fail($ctx.WorkProblem)
+            $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Only check this PC" and send the report.'
+            return [int][ExitCode]::Failed
+        }
         if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
             $lock = [App]::TakeEngineLock()
             if ($null -eq $lock) {

@@ -81,10 +81,17 @@ The top three go to the window as `cause` events. A cause can say that running t
 
 - Nothing is activated, cracked or licensed. Product keys are never read.
 - Microsoft's Authenticode signature is checked on the Office Deployment Tool and on Microsoft's Support and Recovery Assistant before they run.
+- Those programs run from the work folder (`%ProgramData%\OfficeRescue`), which only administrators and SYSTEM can change. Any account may create folders in ProgramData, so a work folder that is already there is checked first: it must belong to Administrators, SYSTEM or the account OfficeRescue runs as, no other account may be able to write to it, and nothing directly inside it may belong to another account or be a link. A folder that fails is moved aside (`OfficeRescue.untrusted-<date>-<random>`) and a new one is made with a protected permission list from the start. If no safe folder can be made, nothing that removes or installs Office starts.
 - Folders are deleted only from an allow-list (Office program folders, Click-to-Run folders, the tool's own work folder). Registry keys are exported before the manual clean-up removes them.
 - Only one run that changes Office can be active at a time (a machine-wide mutex), and only one window per Windows session.
 - Reports are redacted before they are written: user and computer name, SIDs, e-mail addresses, IP and MAC addresses, network paths and key-shaped strings.
 - Windows is kept awake while setup runs.
+
+## Choosing what to install
+
+**Choose for me** (`-Product Auto`, the default) installs the product the PC already has. OfficeRescue reads the Click-to-Run product ids (`ProductReleaseIds`) and takes the first one that is a suite in its catalog, then a single app; Visio, Project, language packs and ids that are not in the catalog do not count. Before it removes Office it writes those ids to `removed-office.txt` in the work folder, so after a restart, or after **Remove Office** and a later **Install Office**, the same product comes back. Only when nothing is known does it mean Microsoft 365. The point: someone who bought Office 2021 once and presses **Fix Office** gets Office 2021 back, which their licence activates, not a subscription they do not have.
+
+32 or 64-bit: what the person chooses wins. Otherwise 32-bit Windows gets 32-bit Office, and a Click-to-Run Office that is still installed decides, because Microsoft's installer refuses to put 32-bit and 64-bit Office side by side. Then a PC with less than 3.5 GB of memory gets 32-bit and every other PC 64-bit. When the person chose the other bitness than the Office that is still installed, the install stops at once with that explanation instead of failing after the download.
 
 ## Demo mode
 
@@ -115,6 +122,8 @@ The build (`installer/Build-Installer.ps1`) and the test (`installer/Test-Instal
 | --- | --- |
 | Logic, quoting, catalog, report ranking, safety allow-lists | `-Mode SelfTest` |
 | Installed layout: reports stay out of Program Files, the shortcut finds the launcher | `-Mode SelfTest` (group `Installed`) |
+| Work folder rules; on Windows as administrator also real folders: a safe new folder, a folder Users can change, a link inside | `-Mode SelfTest` (group `WorkFolder`) |
+| "Choose for me", 32 or 64-bit, language codes, app names | `-Mode SelfTest` (group `Choices`) |
 | Window model, launch options, markup structure, event round trip | `-Mode SelfTest` (groups `Args` to `Drawing`) |
 | Engine to window pipeline with a real child process | `-Mode SelfTest` (groups `Pipeline`, `TemplateRun`) |
 | The real window on Windows | `-Mode GuiCheck` |

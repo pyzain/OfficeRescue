@@ -261,6 +261,7 @@ class SelfTest {
         $tmpDir = [System.IO.Path]::GetTempPath()
         $good = [System.IO.Path]::Combine($tmpDir, 'officerescue-selftest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
         $bad = [System.IO.Path]::Combine($tmpDir, 'officerescue-selftest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+        $big = [System.IO.Path]::Combine($tmpDir, 'officerescue-selftest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
         try {
             $za = $zt::Open($good, 'Create')
             try {
@@ -280,6 +281,20 @@ class SelfTest {
             $lines = [string[]]@([TemplateScanner]::Lines($res, 'sample.xlsx'))
             [SelfTest]::Has('report names the minimum edition', ($lines -join "`n"), 'Excel 2024')
 
+            # a sheet of about 10 million characters is read in pieces: every formula counted once, none lost
+            $sb = [System.Text.StringBuilder]::new()
+            [void]$sb.Append('<worksheet><sheetData><row r="1">')
+            $filler = ('<c r="Z1"><v>123456789</v></c>' * 170)
+            for ($i = 0; $i -lt 2000; $i++) { [void]$sb.Append('<c r="A1" cm="1"><f>_xlfn.XLOOKUP(' + [string]$i + ',A:A,B:B)</f><v>1</v></c>').Append($filler) }
+            [void]$sb.Append('</row></sheetData></worksheet>')
+            $za = $zt::Open($big, 'Create')
+            try { [SelfTest]::AddEntry($za, 'xl/worksheets/sheet1.xml', $sb.ToString()) } finally { $za.Dispose() }
+            $res4 = [TemplateScanner]::Scan($big)
+            [SelfTest]::Check('a large sheet is read', [bool]$res4.Ok, [string]$res4.Error)
+            [SelfTest]::Eq('...every formula in it is counted exactly once', $res4.Formulas, 2000)
+            [SelfTest]::Eq('...and every dynamic-array cell', $res4.DynamicCells, 2000)
+            [SelfTest]::Check('...and it is not reported as cut short', (-not [bool]$res4.Partial), '')
+
             [System.IO.File]::WriteAllText($bad, 'this is not a zip file')
             $res2 = [TemplateScanner]::Scan($bad)
             [SelfTest]::Check('a corrupt file is reported, not thrown', ((-not [bool]$res2.Ok) -and ([string]$res2.Error).Length -gt 0), '')
@@ -287,7 +302,7 @@ class SelfTest {
             [SelfTest]::Check('a missing file is reported', ((-not [bool]$res3.Ok) -and ([string]$res3.Error).Length -gt 0), '')
         }
         finally {
-            foreach ($p in @($good, $bad)) {
+            foreach ($p in @($good, $bad, $big)) {
                 try { if ([System.IO.File]::Exists($p)) { [System.IO.File]::Delete($p) } } catch { }
             }
         }
@@ -421,6 +436,128 @@ class SelfTest {
         [SelfTest]::Check('a work folder that is not clearly ours is not trusted', (-not [FsClean]::Allowed('C:\Temp\anything', $c)), '')
     }
 
+    # the work folder: only a folder that no other account can change is used (see WorkFolder)
+    static [void] TestWorkFolder() {
+        [Ui]::Step('Work folder: only a folder that other accounts cannot change is used')
+        $me = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        $t = [WorkFolder]::TrustedSids($me)
+        $admins = 'Allow;S-1-5-32-544;2032127'
+        $system = 'Allow;S-1-5-18;2032127'
+        [SelfTest]::Eq('owned by Administrators, only Administrators and SYSTEM can change it', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, $system), $false, $t), '')
+        [SelfTest]::Eq('owned by SYSTEM is fine', [WorkFolder]::Problem('S-1-5-18', [string[]]@($admins), $false, $t), '')
+        [SelfTest]::Eq('owned by the account OfficeRescue runs as is fine', [WorkFolder]::Problem($me, [string[]]@($admins), $false, $t), '')
+        [SelfTest]::Has('owned by another account is refused', [WorkFolder]::Problem('S-1-5-21-9-9-9-1002', [string[]]@($admins), $false, $t), 'belongs to another account')
+        [SelfTest]::Eq('Users may read and run', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, 'Allow;S-1-5-32-545;1179817'), $false, $t), '')
+        [SelfTest]::Has('Users may not add files', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, 'Allow;S-1-5-32-545;2'), $false, $t), 'another account can change it')
+        [SelfTest]::Has('Authenticated Users may not add folders (the ProgramData default)', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('Allow;S-1-5-11;4'), $false, $t), 'S-1-5-11')
+        [SelfTest]::Has('CREATOR OWNER with full control is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('Allow;S-1-3-0;268435456'), $false, $t), 'S-1-3-0')
+        [SelfTest]::Has('Everyone with Modify is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('Allow;S-1-1-0;1245631'), $false, $t), 'S-1-1-0')
+        [SelfTest]::Eq('an entry that denies writing is not a problem', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, 'Deny;S-1-1-0;278'), $false, $t), '')
+        [SelfTest]::Has('a link to another place is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins), $true, $t), 'link')
+        [SelfTest]::Has('an owner that cannot be read is refused', [WorkFolder]::Problem('', [string[]]@($admins), $false, $t), 'owner')
+        [SelfTest]::Has('a permission that cannot be read is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('garbage'), $false, $t), 'could not be read')
+
+        if (-not ([EnvUtil]::OnWindows() -and [WorkFolder]::IsAdmin())) {
+            [Ui]::Info('(the tests on real folders need Windows and administrator rights and are skipped here)')
+            return
+        }
+        $base = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-wf-' + [guid]::NewGuid().ToString('N'))
+        try {
+            [void][System.IO.Directory]::CreateDirectory($base)
+            $self = [WorkFolder]::TrustedSids([WorkFolder]::CurrentSid())
+            $fresh = [System.IO.Path]::Combine($base, 'OfficeRescue')
+            [SelfTest]::Eq('a new folder is made', [WorkFolder]::CreateSecure($fresh), '')
+            [SelfTest]::Eq('...and nobody else can change it', [WorkFolder]::Check($fresh, $self), '')
+            $sec = [WorkFolder]::Read($fresh)
+            [SelfTest]::Eq('...it has exactly two permission entries', $sec.Aces.Length, 2)
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fresh, 'install.xml'), 'x')
+            [SelfTest]::Eq('...files made inside it by OfficeRescue are fine', [WorkFolder]::Check($fresh, $self), '')
+
+            $open = [System.IO.Path]::Combine($base, 'Open\OfficeRescue')
+            [void][System.IO.Directory]::CreateDirectory($open)
+            $r = [NativeProc]::Run([NativeProc]::Sys32('icacls.exe'), @($open, '/grant', '*S-1-5-32-545:(OI)(CI)M'), 30)
+            [SelfTest]::Check('a folder that Users can change is recognised', ([WorkFolder]::Check($open, $self)).Contains('S-1-5-32-545'), $r.Combined())
+            $res = [WorkFolder]::Prepare($open)
+            [SelfTest]::Eq('...it is replaced by a safe one', [string]$res.Problem, '')
+            [SelfTest]::Eq('...at the same place', [string]$res.Path, $open)
+            [SelfTest]::Eq('...which nobody else can change', [WorkFolder]::Check($open, $self), '')
+            $aside = @([System.IO.Directory]::GetDirectories([System.IO.Path]::GetDirectoryName($open), 'OfficeRescue.untrusted-*'))
+            [SelfTest]::Eq('...and the old one is kept aside, untouched', $aside.Count, 1)
+            [SelfTest]::Check('...and the reason is noted', ($res.Notes.Count -ge 1), '')
+
+            $linked = [System.IO.Path]::Combine($base, 'Linked\OfficeRescue')
+            [void][System.IO.Directory]::CreateDirectory($linked)
+            $target = [System.IO.Path]::Combine($base, 'Target')
+            [void][System.IO.Directory]::CreateDirectory($target)
+            $j = [NativeProc]::Run([NativeProc]::Sys32('cmd.exe'), @('/c', 'mklink', '/J', [System.IO.Path]::Combine($linked, 'odt'), $target), 30)
+            if ($j.Ok()) {
+                [SelfTest]::Has('a link inside the work folder is recognised', [WorkFolder]::Check($linked, $self), 'link')
+                try { [System.IO.Directory]::Delete([System.IO.Path]::Combine($linked, 'odt')) } catch { }
+            }
+            else { [Ui]::Info('(could not make a test link: ' + $j.Combined() + ')') }
+            [SelfTest]::Check('...and the folder it pointed to was not touched', [System.IO.Directory]::Exists($target), '')
+        }
+        finally {
+            try { [void][NativeProc]::Run([NativeProc]::Sys32('icacls.exe'), @($base, '/reset', '/t', '/c', '/q'), 60) } catch { }
+            try { if ([System.IO.Directory]::Exists($base)) { [System.IO.Directory]::Delete($base, $true) } } catch { }
+        }
+    }
+
+    # what gets installed when the person lets OfficeRescue choose
+    static [void] TestChoices() {
+        [Ui]::Step('Choices: product, 32 or 64-bit, app names')
+        [SelfTest]::Eq('64-bit on a normal 64-bit PC', [Installer]::ChooseEdition('Auto', $true, 8.0, ''), '64')
+        [SelfTest]::Eq('32-bit on 32-bit Windows', [Installer]::ChooseEdition('Auto', $false, 8.0, ''), '32')
+        [SelfTest]::Eq('32-bit when the Office still installed is 32-bit', [Installer]::ChooseEdition('Auto', $true, 16.0, 'x86'), '32')
+        [SelfTest]::Eq('64-bit when the Office still installed is 64-bit, even with little memory', [Installer]::ChooseEdition('Auto', $true, 2.0, 'x64'), '64')
+        [SelfTest]::Eq('32-bit with little memory and no Office', [Installer]::ChooseEdition('Auto', $true, 2.0, ''), '32')
+        [SelfTest]::Eq('the person''s choice wins (x86)', [Installer]::ChooseEdition('x86', $true, 16.0, 'x64'), '32')
+        [SelfTest]::Eq('the person''s choice wins (x64)', [Installer]::ChooseEdition('x64', $true, 2.0, 'x86'), '64')
+        [SelfTest]::Eq('unknown memory counts as enough', [Installer]::ChooseEdition('', $true, 0.0, ''), '64')
+
+        [SelfTest]::Eq('owned: a one-time-purchase suite is found', [Catalog]::Owned([string[]]@('HomeStudent2021Retail')), '2021-Home')
+        [SelfTest]::Eq('owned: the suite counts before Visio and language packs', [Catalog]::Owned([string[]]@('VisioPro2021Retail', 'LanguagePack', 'HomeBusiness2024Retail')), '2024-HomeBusiness')
+        [SelfTest]::Eq('owned: the suite counts before a single app', [Catalog]::Owned([string[]]@('Excel2021Retail', 'Professional2021Retail')), '2021-Pro')
+        [SelfTest]::Eq('owned: a single app alone is found', [Catalog]::Owned([string[]]@('Word2024Retail')), '2024-Word')
+        [SelfTest]::Eq('owned: Microsoft 365 is found', [Catalog]::Owned([string[]]@('O365HomePremRetail')), 'M365-Home')
+        [SelfTest]::Eq('owned: an id that is not in the catalog is not guessed', [Catalog]::Owned([string[]]@('HomeStudentRetail', 'OneNoteFreeRetail')), '')
+        [SelfTest]::Eq('owned: nothing', [Catalog]::Owned([string[]]@()), '')
+
+        [SelfTest]::Eq('ids are read from the registry text', ([OwnedOffice]::Parse('HomeStudent2021Retail, VisioPro2021Retail,,') -join '|'), 'HomeStudent2021Retail|VisioPro2021Retail')
+        [SelfTest]::Eq('...a comment line is ignored', ([OwnedOffice]::Parse("# removed on 2026-12-15`r`nHomeBusiness2021Retail`r`n") -join '|'), 'HomeBusiness2021Retail')
+        [SelfTest]::Eq('...junk is dropped', ([OwnedOffice]::Parse('Home Student;2021, <x>, Word2024Retail') -join '|'), 'Word2024Retail')
+        $o = [OwnedOffice]::new()
+        [SelfTest]::Eq('nothing known: Microsoft 365', $o.Choice(), 'M365-Home')
+        [SelfTest]::Eq('...and no source', $o.ChoiceSource(), '')
+        $o.Removed = [string[]]@('HomeStudent2021Retail')
+        [SelfTest]::Eq('after a removal (and a restart): the same product again', $o.Choice(), '2021-Home')
+        [SelfTest]::Eq('...from the note OfficeRescue kept', $o.ChoiceSource(), 'removed')
+        $o.Installed = [string[]]@('O365HomePremRetail', 'VisioProRetail')
+        [SelfTest]::Eq('what is installed now comes first', $o.Choice(), 'M365-Home')
+        [SelfTest]::Eq('...and is named as installed', $o.ChoiceSource(), 'installed')
+        [SelfTest]::Eq('Visio is noticed among the installed products', ($o.InstalledAddOns() -join ','), 'Visio')
+        $dir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-owned-' + [guid]::NewGuid().ToString('N'))
+        try {
+            [void][System.IO.Directory]::CreateDirectory($dir)
+            [OwnedOffice]::Remember($dir, [string[]]@('HomeBusiness2021Retail', 'LanguagePack'))
+            $back = [OwnedOffice]::Read($dir)
+            [SelfTest]::Eq('the note of removed products is read back', ($back.Removed -join '|'), 'HomeBusiness2021Retail|LanguagePack')
+        }
+        finally { try { [System.IO.Directory]::Delete($dir, $true) } catch { } }
+
+        $pl = [OfficePlan]::new()
+        $pl.Language = 'en-us, english, fr-fr'
+        [SelfTest]::Eq('a word that is not a language code is left out', ($pl.Languages() -join ','), 'en-us,fr-fr')
+        [SelfTest]::Eq('...and is reported', ($pl.IgnoredLanguages() -join ','), 'english')
+        [SelfTest]::Eq('the window accepts the same codes as the engine', ([LaunchOptions]::new()).Problems().Length, 0)
+        $lo = [LaunchOptions]::new()
+        $lo.Language = 'zh-hans-cn-x'
+        [SelfTest]::Check('...and refuses a code the engine would leave out', ($lo.Problems().Length -ge 1), '')
+
+        [SelfTest]::Eq('program names become app names', ([ProcUtil]::Friendly([string[]]@('WINWORD', 'excel', 'POWERPNT', 'ONENOTE', 'ONENOTEM')) -join ', '), 'Word, Excel, PowerPoint, OneNote')
+        [SelfTest]::Eq('...an unknown name is kept', ([ProcUtil]::Friendly([string[]]@('Something')) -join ', '), 'Something')
+    }
+
     # the installed layout: reports stay out of Program Files, and the shortcut points at the launcher
     static [void] TestInstalledLayout() {
         [Ui]::Step('Installed layout (Program Files)')
@@ -485,6 +622,8 @@ class SelfTest {
                 'Diagnoser' { [SelfTest]::TestDiagnoser() }
                 'Safety' { [SelfTest]::TestSafety() }
                 'Installed' { [SelfTest]::TestInstalledLayout() }
+                'WorkFolder' { [SelfTest]::TestWorkFolder() }
+                'Choices' { [SelfTest]::TestChoices() }
                 'Args' { [GuiSelfTest]::TestArgs() }
                 'EventLines' { [GuiSelfTest]::TestEventLines() }
                 'Model' { [GuiSelfTest]::TestModel() }
@@ -504,7 +643,7 @@ class SelfTest {
         [SelfTest]::Passed = 0
         [SelfTest]::Failed = 0
         [Ui]::Head('Self-test: logic only, nothing on this PC is changed')
-        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
+        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'WorkFolder', 'Choices', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
             [SelfTest]::Group($g)
         }
         [Ui]::Line('', '')

@@ -306,7 +306,7 @@ class GuiXaml {
                     <ComboBox x:Name="ArchBox" Padding="8,6"/>
                   </StackPanel>
                 </Grid>
-                <TextBlock Text="MatchOS means the same language as Windows. You can also type ids such as en-us,fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0"/>
+                <TextBlock Text="Most people keep Same as Windows. For another language, pick it or type its code, such as fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0" TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
 

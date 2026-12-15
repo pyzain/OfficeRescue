@@ -69,7 +69,7 @@ class EnvCheck : DiagCheck {
         }
         $open = [ProcUtil]::Running([ProcUtil]::AppNames())
         if ($open.Length -gt 0) {
-            $this.Note('OFFICE.APPS.OPEN', [Severity]::Info, ('Office programs are open: ' + ($open -join ', ')), 'They are closed automatically before Office is removed, so anything unsaved in them would be lost.', 'Save and close your Office files first.')
+            $this.Note('OFFICE.APPS.OPEN', [Severity]::Info, ('Office programs are open: ' + ([ProcUtil]::Friendly($open) -join ', ')), 'They are closed automatically before Office is removed, so anything unsaved in them would be lost.', 'Save and close your Office files first.')
         }
         $cs = [CimUtil]::First('Win32_ComputerSystem')
         if ($null -ne $cs -and $cs.UserName) {
@@ -586,7 +586,7 @@ class DiskSpeedCheck : DiagCheck {
     }
     [void] Run() {
         $dir = $this.Ctx.WorkDir
-        if ([string]::IsNullOrEmpty($dir) -or -not [System.IO.Directory]::Exists($dir)) { $dir = [System.IO.Path]::GetTempPath() }
+        if ([string]::IsNullOrEmpty($dir) -or $this.Ctx.WorkProblem -or -not [System.IO.Directory]::Exists($dir)) { $dir = [System.IO.Path]::GetTempPath() }
         $mbps = [DiskSpeed]::Measure($dir, 32)
         if ($mbps -lt 0) {
             $this.Fact('Disk write speed', 'could not be measured')

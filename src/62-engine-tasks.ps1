@@ -236,7 +236,7 @@ class Cleaner {
         if ($ask) {
             foreach ($l in $s.Describe()) { [Ui]::Info($l) }
             $running = [ProcUtil]::Running([ProcUtil]::AppNames())
-            if ($running.Length -gt 0) { [Ui]::Warn('These Office programs are open and will be closed: ' + ($running -join ', ')) }
+            if ($running.Length -gt 0) { [Ui]::Warn('These Office programs are open and will be closed: ' + ([ProcUtil]::Friendly($running) -join ', ')) }
             if ((-not $c.DryRun) -and (-not [Ui]::Confirm('Remove ALL Office products listed above? Save and close your Office files first.', $c.Yes, $c.Interactive))) {
                 [Ui]::Warn('Cancelled. Nothing was changed.')
                 [EventBus]::Phase('clean', 'skip', 'Cancelled')
@@ -244,6 +244,8 @@ class Cleaner {
                 return $res
             }
         }
+        # so that "Choose for me" can install the same product again, also after a restart
+        if (-not $c.DryRun) { [OwnedOffice]::Remember($c.WorkDir, $s.C2RProducts) }
         $this.RestorePoint()
         if (-not $c.DryRun) { [ProcUtil]::Kill([ProcUtil]::AppNames()); Start-Sleep -Seconds 2 }
 
@@ -350,17 +352,32 @@ class Installer {
         $this.Watch = [RunWatch]::new($ctx)
     }
 
+    # '32' or '64'. What the person chose wins. Otherwise: 32-bit Windows needs 32-bit Office; a Click-to-Run
+    # Office that is still installed decides, because Microsoft's setup refuses to put 32-bit and 64-bit
+    # Office side by side; below 3.5 GB of memory 32-bit is lighter; everything else gets 64-bit.
+    static [string] ChooseEdition([string]$requested, [bool]$os64, [double]$ramGb, [string]$installedPlatform) {
+        if ($requested -ieq 'x86') { return '32' }
+        if ($requested -ieq 'x64') { return '64' }
+        if (-not $os64) { return '32' }
+        if ($installedPlatform -ieq 'x86') { return '32' }
+        if ($installedPlatform -ieq 'x64') { return '64' }
+        if ($ramGb -gt 0 -and $ramGb -lt 3.5) { return '32' }
+        return '64'
+    }
+
+    # x86 / x64 of the Click-to-Run Office that is installed right now, '' when there is none.
+    hidden [string] InstalledPlatform() {
+        if ($this.State.C2RProducts.Count -eq 0) { return '' }
+        return [string]$this.State.C2RPlatform
+    }
+
     hidden [string] PickArch() {
-        $a = $this.Ctx.Arch
-        $pick = '64'
-        if ($a -ieq 'x86') { $pick = '32' }
-        elseif ($a -ieq 'x64') { $pick = '64' }
-        elseif (-not [Environment]::Is64BitOperatingSystem) { $pick = '32' }
-        else {
+        $ram = 0.0
+        if ([Environment]::Is64BitOperatingSystem -and ($this.Ctx.Arch -inotmatch '^x(86|64)$')) {
             $os = [CimUtil]::First('Win32_OperatingSystem')
-            if ($null -ne $os -and (([double]$os.TotalVisibleMemorySize) / 1048576.0) -lt 3.5) { $pick = '32' }
+            if ($null -ne $os) { $ram = ([double]$os.TotalVisibleMemorySize) / 1048576.0 }
         }
-        return $pick
+        return [Installer]::ChooseEdition($this.Ctx.Arch, [Environment]::Is64BitOperatingSystem, $ram, $this.InstalledPlatform())
     }
 
     [OfficePlan] BuildPlan() {
@@ -488,6 +505,7 @@ class Installer {
         [Ui]::Info('Product   : ' + $plan.Product.Label + '  [' + $plan.Product.ProductId + ']')
         [Ui]::Info('Edition   : ' + $edText + '   Channel: ' + $plan.Channel + '   Language: ' + ($plan.Languages() -join ', '))
         [Ui]::Info('Apps      : ' + ($plan.AppLabels() -join ', '))
+        foreach ($bad in $plan.IgnoredLanguages()) { [Ui]::Warn('"' + $bad + '" is not a language code such as en-us, so it is left out.') }
         [EventBus]::Emit('summary', @{ product = $plan.Product.Label; productId = $plan.Product.ProductId; apps = $plan.AppLabels(); edition = $edText; channel = $plan.Channel; language = ($plan.Languages() -join ', ') })
         if (-not $plan.Product.Verified -and $plan.Product.Note) { [Ui]::Warn($plan.Product.Note) }
         if ($plan.Product.Family -eq '2019') { [Ui]::Warn('Office 2019 has no XLOOKUP, dynamic arrays or LET, and is out of support. Consider 2021, 2024 or Microsoft 365.') }
@@ -496,6 +514,19 @@ class Installer {
             else { [Ui]::Warn($x + ' is a separate product and needs its own licence.') }
         }
         [Ui]::Info('The tool installs the apps only. Activation is yours to do (sign in, or enter your licence in File > Account).')
+
+        # only reachable when the person chose the other bitness themselves: stop now, not after a long download
+        $have = $this.InstalledPlatform()
+        $want = 'x64'
+        if ($plan.Edition -eq '32') { $want = 'x86' }
+        if ($have -and ($have -ine $want)) {
+            $haveText = '64-bit'
+            if ($have -ieq 'x86') { $haveText = '32-bit' }
+            $r.Message = 'The Office already on this PC is ' + $haveText + ', and Microsoft''s installer cannot put ' + $edText + ' Office next to it. Choose ' + $haveText + ' under Version, or use Fix Office, which removes the old Office first.'
+            if ($c.Mode -eq 'Auto') { $r.Message = 'Part of the old ' + $haveText + ' Office is still on this PC, and Microsoft''s installer cannot put ' + $edText + ' Office next to it. Restart Windows and run Fix Office again, or choose ' + $haveText + ' under Version.' }
+            [Ui]::Fail($r.Message)
+            return $r
+        }
 
         if (-not $this.SpaceOk()) {
             if (-not $c.Force) {

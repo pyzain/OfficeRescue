@@ -191,6 +191,26 @@ class Catalog {
         return $null
     }
 
+    # The catalog key of the product someone owns, from Click-to-Run product ids such as
+    # 'HomeStudent2021Retail,VisioPro2021Retail,LanguagePack'. Suites count before single apps; add-ons,
+    # language packs and ids that are not in the catalog are skipped. '' when nothing fits.
+    static [string] Owned([string[]]$ids) {
+        if ($null -eq $ids) { return '' }
+        foreach ($pass in @('suite', 'single')) {
+            foreach ($raw in $ids) {
+                $id = ([string]$raw).Trim()
+                if ($id.Length -eq 0) { continue }
+                foreach ($p in [Catalog]::All()) {
+                    if ($p.ProductId -ine $id) { continue }
+                    if ($pass -eq 'suite' -and $p.Standalone) { continue }
+                    if ($pass -eq 'single' -and -not $p.Standalone) { continue }
+                    return $p.Key
+                }
+            }
+        }
+        return ''
+    }
+
     # Visio and Project are separate products with their own licence; their ids follow the main product.
     static [string] AddOnId([OfficeProduct]$main, [string]$addOn) {
         if ($null -eq $main) { return '' }
@@ -286,13 +306,25 @@ class OfficePlan {
         return $list.ToArray()
     }
 
+    static [bool] IsLanguageId([string]$t) { return ($t -match '^(MatchOS|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2})$') }
+
     [string[]] Languages() {
         $l = [System.Collections.Generic.List[string]]::new()
         foreach ($raw in $this.Language.Split(',')) {
             $t = $raw.Trim()
-            if ($t -match '^(MatchOS|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2})$' -and -not $l.Contains($t)) { $l.Add($t) }
+            if ([OfficePlan]::IsLanguageId($t) -and -not $l.Contains($t)) { $l.Add($t) }
         }
         if ($l.Count -eq 0) { $l.Add('MatchOS') }
+        return $l.ToArray()
+    }
+
+    # What was typed but is not a language id (it is left out, so say so instead of silently using another).
+    [string[]] IgnoredLanguages() {
+        $l = [System.Collections.Generic.List[string]]::new()
+        foreach ($raw in $this.Language.Split(',')) {
+            $t = $raw.Trim()
+            if ($t.Length -gt 0 -and -not [OfficePlan]::IsLanguageId($t)) { $l.Add($t) }
+        }
         return $l.ToArray()
     }
 

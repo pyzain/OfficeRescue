@@ -198,7 +198,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$script:ToolVersion = '2.0.1'
+$script:ToolVersion = '2.0.2'
 $script:OnWindows = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
 # Windows can lock PowerShell into a restricted mode (AppLocker / Device Guard). Classes, windows and the
 # installer helpers do not work there, so say so plainly instead of failing with a confusing error.
@@ -741,6 +741,8 @@ class Ctx {
     [string] $ScriptDir = ''
     [string] $OutDir = ''
     [string] $WorkDir = ''
+    # set when no safe work folder could be made; nothing that runs downloaded programs may start then
+    [string] $WorkProblem = ''
     [string] $Stamp = ''
     [string] $Version = ''
     [string] $PSVer = ''
@@ -1242,6 +1244,188 @@ class FsUtil {
         }
         catch { $lines = [string[]]@() }
         return $lines
+    }
+}
+
+# The work folder holds the Microsoft programs that OfficeRescue downloads and runs as administrator, so
+# only administrators may be able to change it. Any account can create folders in ProgramData (and in the
+# root of a drive), so a folder that already exists is only used when its owner and its permissions show
+# that no other account can change it. Otherwise it is moved aside and a new one is made.
+class WorkFolder {
+    # Administrators, SYSTEM, TrustedInstaller, and the account OfficeRescue itself runs as.
+    static [string[]] TrustedSids([string]$self) {
+        $l = [System.Collections.Generic.List[string]]::new()
+        foreach ($s in @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')) { $l.Add($s) }
+        if (-not [string]::IsNullOrEmpty($self)) { $l.Add($self) }
+        return $l.ToArray()
+    }
+
+    # Rights that let an account add, replace or delete files, or change the permissions: write and append
+    # data, extended and plain attributes, delete child, delete, change permissions, take ownership, and the
+    # generic write / all bits that inherited entries can carry.
+    static [long] WriteMask() { return [long]0x500D0156 }
+
+    # The decision itself, kept free of Windows calls so the self-test can check it anywhere.
+    # $aces holds 'Allow;S-1-...;rights' or 'Deny;S-1-...;rights' strings. Returns '' when only trusted
+    # accounts own the item and can change it, otherwise the reason in plain words.
+    static [string] Problem([string]$owner, [string[]]$aces, [bool]$isLink, [string[]]$trusted) {
+        if ($isLink) { return 'it is a link to another place' }
+        if ([string]::IsNullOrEmpty($owner)) { return 'its owner could not be read' }
+        if ($trusted -notcontains $owner) { return ('it belongs to another account (' + $owner + ')') }
+        foreach ($a in $aces) {
+            $p = ([string]$a).Split([char]';')
+            if ($p.Length -ne 3) { return 'its permissions could not be read' }
+            if ($p[0] -ne 'Allow') { continue }
+            $rights = [long]0
+            if (-not [long]::TryParse($p[2], [ref]$rights)) { return 'its permissions could not be read' }
+            if (($rights -band [WorkFolder]::WriteMask()) -eq 0) { continue }
+            if ($trusted -notcontains $p[1]) { return ('another account can change it (' + $p[1] + ')') }
+        }
+        return ''
+    }
+
+    # True when this process runs with administrator rights (checked by SID, so any Windows language works).
+    static [bool] IsAdmin() {
+        $ok = $false
+        try {
+            $wi = 'System.Security.Principal.WindowsIdentity' -as [type]
+            $wp = 'System.Security.Principal.WindowsPrincipal' -as [type]
+            $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
+            if ($null -ne $wi -and $null -ne $wp -and $null -ne $sidType) {
+                $principal = New-Object -TypeName $wp.FullName -ArgumentList $wi::GetCurrent()
+                $ok = [bool]$principal.IsInRole((New-Object -TypeName $sidType.FullName -ArgumentList 'S-1-5-32-544'))
+            }
+        }
+        catch { $ok = $false }
+        return $ok
+    }
+
+    static [string] CurrentSid() {
+        $sid = ''
+        try {
+            $wi = 'System.Security.Principal.WindowsIdentity' -as [type]
+            if ($null -ne $wi) { $sid = [string]$wi::GetCurrent().User.Value }
+        }
+        catch { $sid = '' }
+        return $sid
+    }
+
+    # Owner, access entries and link flag of a file or folder (Windows only).
+    static [hashtable] Read([string]$path) {
+        $res = @{ Owner = ''; Aces = [string[]]@(); IsLink = $false; Error = '' }
+        try {
+            $res.IsLink = (([System.IO.File]::GetAttributes($path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+            $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+            $res.Owner = [string]$acl.GetOwner($sidType).Value
+            $l = [System.Collections.Generic.List[string]]::new()
+            foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {
+                $bits = [long][int]$r.FileSystemRights
+                if ($bits -lt 0) { $bits += 4294967296 }
+                $l.Add([string]$r.AccessControlType + ';' + [string]$r.IdentityReference.Value + ';' + [string]$bits)
+            }
+            $res.Aces = $l.ToArray()
+        }
+        catch { $res.Error = $_.Exception.Message }
+        return $res
+    }
+
+    # '' when the folder is safe to use. The folder itself must be owned and changeable only by trusted
+    # accounts. What is directly inside must be owned by them and must not be a link; anything someone else
+    # put there while the folder was still open to them would show up as owned by that account.
+    static [string] Check([string]$root, [string[]]$trusted) {
+        if (-not [System.IO.Directory]::Exists($root)) { return 'it is not a folder' }
+        $top = [WorkFolder]::Read($root)
+        if ($top.Error) { return ('its permissions could not be read: ' + $top.Error) }
+        $why = [WorkFolder]::Problem($top.Owner, $top.Aces, $top.IsLink, $trusted)
+        if ($why) { return $why }
+        $entries = [string[]]@()
+        try { $entries = [System.IO.Directory]::GetFileSystemEntries($root) }
+        catch { return ('it could not be listed: ' + $_.Exception.Message) }
+        if ($entries.Length -gt 500) { return 'it holds too many items to check' }
+        foreach ($e in $entries) {
+            $s = [WorkFolder]::Read($e)
+            if ($s.Error) { return ([System.IO.Path]::GetFileName($e) + ': its permissions could not be read') }
+            $why = [WorkFolder]::Problem($s.Owner, [string[]]@(), $s.IsLink, $trusted)
+            if ($why) { return ([System.IO.Path]::GetFileName($e) + ': ' + $why) }
+        }
+        return ''
+    }
+
+    # Makes the folder with a protected permission list (full control for Administrators and SYSTEM, nothing
+    # inherited), so no other account can put anything in it, not even for a moment. Returns '' or the error.
+    # If the folder appeared in the meantime nothing is changed here; the caller checks it again.
+    static [string] CreateSecure([string]$path) {
+        try {
+            $secType = 'System.Security.AccessControl.DirectorySecurity' -as [type]
+            $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
+            $ruleType = 'System.Security.AccessControl.FileSystemAccessRule' -as [type]
+            if ($null -ne $secType -and $null -ne $sidType -and $null -ne $ruleType) {
+                $sec = New-Object -TypeName $secType.FullName
+                $sec.SetAccessRuleProtection($true, $false)
+                foreach ($s in @('S-1-5-32-544', 'S-1-5-18')) {
+                    $id = New-Object -TypeName $sidType.FullName -ArgumentList $s
+                    $rule = New-Object -TypeName $ruleType.FullName -ArgumentList @($id, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+                    $sec.AddAccessRule($rule)
+                }
+                $m = [System.IO.Directory].GetMethod('CreateDirectory', [type[]]@([string], $secType))
+                if ($null -ne $m) {
+                    [void]$m.Invoke($null, [object[]]@($path, $sec))
+                    return ''
+                }
+                $ext = 'System.IO.FileSystemAclExtensions' -as [type]
+                if ($null -ne $ext) {
+                    $ext::Create([System.IO.DirectoryInfo]::new($path), $sec)
+                    return ''
+                }
+            }
+            # last resort: an ordinary folder, closed to other accounts straight away (Check finds anything
+            # that slipped in before that)
+            [void][System.IO.Directory]::CreateDirectory($path)
+            if (-not [FsUtil]::SecureDir($path)) { return 'its permissions could not be set' }
+        }
+        catch { return $_.Exception.Message }
+        return ''
+    }
+
+    # Returns @{ Path; Problem; Notes }. Path is the folder to use (it changes only when an unsafe folder
+    # could not be moved aside); Problem is '' when Path is safe for running downloaded programs.
+    static [hashtable] Prepare([string]$path) {
+        $notes = [System.Collections.Generic.List[string]]::new()
+        $res = @{ Path = $path; Problem = ''; Notes = $notes }
+        $trusted = [WorkFolder]::TrustedSids([WorkFolder]::CurrentSid())
+        $exists = ([System.IO.Directory]::Exists($path) -or [System.IO.File]::Exists($path))
+        if ($exists) {
+            $why = [WorkFolder]::Check($path, $trusted)
+            if ($why.Length -eq 0) { return $res }
+            $aside = $path.TrimEnd([char]'\') + '.untrusted-' + [Fmt]::Stamp() + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+            try {
+                if ([System.IO.Directory]::Exists($path)) { [System.IO.Directory]::Move($path, $aside) }
+                else { [System.IO.File]::Move($path, $aside) }
+                $notes.Add('The work folder ' + $path + ' was not safe (' + $why + '). It was moved to ' + $aside + ' and a new one was made.')
+            }
+            catch {
+                $fresh = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($path.TrimEnd([char]'\')), 'OfficeRescue-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                $notes.Add('The work folder ' + $path + ' was not safe (' + $why + ') and could not be moved (' + $_.Exception.Message + '). Using ' + $fresh + ' instead.')
+                $path = $fresh
+                $res.Path = $fresh
+            }
+        }
+        $err = [WorkFolder]::CreateSecure($path)
+        if ($err.Length -eq 0) { $err = [WorkFolder]::Check($path, $trusted) }
+        if ($err.Length -gt 0) {
+            # someone may have made the folder again in the meantime: one more try under a name nobody can guess
+            $fresh = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($path.TrimEnd([char]'\')), 'OfficeRescue-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $err2 = [WorkFolder]::CreateSecure($fresh)
+            if ($err2.Length -eq 0) { $err2 = [WorkFolder]::Check($fresh, $trusted) }
+            if ($err2.Length -eq 0) {
+                $notes.Add('The work folder ' + $path + ' could not be used (' + $err + '). Using ' + $fresh + ' instead.')
+                $res.Path = $fresh
+                return $res
+            }
+            $res.Problem = ('OfficeRescue could not make a work folder that only administrators can change (' + $path + ': ' + $err + ').')
+        }
+        return $res
     }
 }
 
@@ -2336,6 +2520,26 @@ class Catalog {
         return $null
     }
 
+    # The catalog key of the product someone owns, from Click-to-Run product ids such as
+    # 'HomeStudent2021Retail,VisioPro2021Retail,LanguagePack'. Suites count before single apps; add-ons,
+    # language packs and ids that are not in the catalog are skipped. '' when nothing fits.
+    static [string] Owned([string[]]$ids) {
+        if ($null -eq $ids) { return '' }
+        foreach ($pass in @('suite', 'single')) {
+            foreach ($raw in $ids) {
+                $id = ([string]$raw).Trim()
+                if ($id.Length -eq 0) { continue }
+                foreach ($p in [Catalog]::All()) {
+                    if ($p.ProductId -ine $id) { continue }
+                    if ($pass -eq 'suite' -and $p.Standalone) { continue }
+                    if ($pass -eq 'single' -and -not $p.Standalone) { continue }
+                    return $p.Key
+                }
+            }
+        }
+        return ''
+    }
+
     # Visio and Project are separate products with their own licence; their ids follow the main product.
     static [string] AddOnId([OfficeProduct]$main, [string]$addOn) {
         if ($null -eq $main) { return '' }
@@ -2431,13 +2635,25 @@ class OfficePlan {
         return $list.ToArray()
     }
 
+    static [bool] IsLanguageId([string]$t) { return ($t -match '^(MatchOS|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2})$') }
+
     [string[]] Languages() {
         $l = [System.Collections.Generic.List[string]]::new()
         foreach ($raw in $this.Language.Split(',')) {
             $t = $raw.Trim()
-            if ($t -match '^(MatchOS|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2})$' -and -not $l.Contains($t)) { $l.Add($t) }
+            if ([OfficePlan]::IsLanguageId($t) -and -not $l.Contains($t)) { $l.Add($t) }
         }
         if ($l.Count -eq 0) { $l.Add('MatchOS') }
+        return $l.ToArray()
+    }
+
+    # What was typed but is not a language id (it is left out, so say so instead of silently using another).
+    [string[]] IgnoredLanguages() {
+        $l = [System.Collections.Generic.List[string]]::new()
+        foreach ($raw in $this.Language.Split(',')) {
+            $t = $raw.Trim()
+            if ($t.Length -gt 0 -and -not [OfficePlan]::IsLanguageId($t)) { $l.Add($t) }
+        }
         return $l.ToArray()
     }
 
@@ -2770,6 +2986,78 @@ class OfficeState {
     }
 }
 
+# Which Office this PC has, or had before OfficeRescue removed it (a restart can come in between), so that
+# "Choose for me" installs the product the person already owns instead of a subscription they may not have.
+class OwnedOffice {
+    [string[]] $Installed = @()
+    [string[]] $Removed = @()
+
+    static [string] FileName() { return 'removed-office.txt' }
+
+    # Product ids from a comma or line separated list; anything that is not a plain id is dropped.
+    static [string[]] Parse([string]$text) {
+        $l = [System.Collections.Generic.List[string]]::new()
+        if ([string]::IsNullOrEmpty($text)) { return $l.ToArray() }
+        foreach ($t in ($text -split '[,\r\n]+')) {
+            $s = $t.Trim()
+            if ($s -match '^[A-Za-z0-9]{2,64}$' -and -not $l.Contains($s)) { $l.Add($s) }
+        }
+        return $l.ToArray()
+    }
+
+    static [OwnedOffice] Read([string]$workDir) {
+        $o = [OwnedOffice]::new()
+        try { $o.Installed = [OwnedOffice]::Parse([RegUtil]::GetString('HKLM', '64', 'SOFTWARE\Microsoft\Office\ClickToRun\Configuration', 'ProductReleaseIds')) } catch { }
+        try {
+            if (-not [string]::IsNullOrEmpty($workDir)) {
+                $f = [System.IO.Path]::Combine($workDir, [OwnedOffice]::FileName())
+                if ([System.IO.File]::Exists($f)) { $o.Removed = [OwnedOffice]::Parse([System.IO.File]::ReadAllText($f)) }
+            }
+        }
+        catch { }
+        return $o
+    }
+
+    # Written just before Office is removed, in the work folder that only administrators can change.
+    static [void] Remember([string]$workDir, [string[]]$ids) {
+        if ([string]::IsNullOrEmpty($workDir) -or $null -eq $ids -or $ids.Length -eq 0) { return }
+        try {
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.Add('# Office products that OfficeRescue removed on ' + [Fmt]::Iso([datetime]::Now))
+            foreach ($id in [OwnedOffice]::Parse(($ids -join ','))) { $lines.Add($id) }
+            $text = ($lines.ToArray() -join [Environment]::NewLine) + [Environment]::NewLine
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($workDir, [OwnedOffice]::FileName()), $text, [System.Text.UTF8Encoding]::new($false))
+        }
+        catch { }
+    }
+
+    # Catalog key to install when the person lets OfficeRescue choose.
+    [string] Choice() {
+        $k = [Catalog]::Owned($this.Installed)
+        if ($k) { return $k }
+        $k = [Catalog]::Owned($this.Removed)
+        if ($k) { return $k }
+        return 'M365-Home'
+    }
+
+    # 'installed', 'removed', or '' when nothing is known and the default product is used.
+    [string] ChoiceSource() {
+        if ([Catalog]::Owned($this.Installed)) { return 'installed' }
+        if ([Catalog]::Owned($this.Removed)) { return 'removed' }
+        return ''
+    }
+
+    # Visio and Project among the installed products (they are removed with the rest of Office).
+    [string[]] InstalledAddOns() {
+        $l = [System.Collections.Generic.List[string]]::new()
+        foreach ($id in $this.Installed) {
+            if ($id -match '^(?i)Visio' -and -not $l.Contains('Visio')) { $l.Add('Visio') }
+            if ($id -match '^(?i)Project' -and -not $l.Contains('Project')) { $l.Add('Project') }
+        }
+        return $l.ToArray()
+    }
+}
+
 # What to install and how: builds the ODT configuration documents.
 
 class DiagCheck {
@@ -2843,7 +3131,7 @@ class EnvCheck : DiagCheck {
         }
         $open = [ProcUtil]::Running([ProcUtil]::AppNames())
         if ($open.Length -gt 0) {
-            $this.Note('OFFICE.APPS.OPEN', [Severity]::Info, ('Office programs are open: ' + ($open -join ', ')), 'They are closed automatically before Office is removed, so anything unsaved in them would be lost.', 'Save and close your Office files first.')
+            $this.Note('OFFICE.APPS.OPEN', [Severity]::Info, ('Office programs are open: ' + ([ProcUtil]::Friendly($open) -join ', ')), 'They are closed automatically before Office is removed, so anything unsaved in them would be lost.', 'Save and close your Office files first.')
         }
         $cs = [CimUtil]::First('Win32_ComputerSystem')
         if ($null -ne $cs -and $cs.UserName) {
@@ -3360,7 +3648,7 @@ class DiskSpeedCheck : DiagCheck {
     }
     [void] Run() {
         $dir = $this.Ctx.WorkDir
-        if ([string]::IsNullOrEmpty($dir) -or -not [System.IO.Directory]::Exists($dir)) { $dir = [System.IO.Path]::GetTempPath() }
+        if ([string]::IsNullOrEmpty($dir) -or $this.Ctx.WorkProblem -or -not [System.IO.Directory]::Exists($dir)) { $dir = [System.IO.Path]::GetTempPath() }
         $mbps = [DiskSpeed]::Measure($dir, 32)
         if ($mbps -lt 0) {
             $this.Fact('Disk write speed', 'could not be measured')
@@ -4448,6 +4736,20 @@ class ProcUtil {
         return [string[]]@('WINWORD', 'EXCEL', 'POWERPNT', 'OUTLOOK', 'ONENOTE', 'ONENOTEM', 'MSACCESS', 'MSPUB', 'VISIO', 'WINPROJ', 'lync', 'UcMapi', 'GROOVE')
     }
 
+    # The names people know (Word, not WINWORD), each once, in the order given.
+    static [string[]] Friendly([string[]]$processNames) {
+        $map = @{ WINWORD = 'Word'; EXCEL = 'Excel'; POWERPNT = 'PowerPoint'; OUTLOOK = 'Outlook'; ONENOTE = 'OneNote'; ONENOTEM = 'OneNote'; MSACCESS = 'Access'; MSPUB = 'Publisher'; VISIO = 'Visio'; WINPROJ = 'Project'; LYNC = 'Skype for Business'; UCMAPI = 'Skype for Business'; GROOVE = 'OneDrive for Business' }
+        $l = [System.Collections.Generic.List[string]]::new()
+        if ($null -eq $processNames) { return $l.ToArray() }
+        foreach ($n in $processNames) {
+            $k = ([string]$n).ToUpperInvariant()
+            $name = [string]$n
+            if ($map.ContainsKey($k)) { $name = [string]$map[$k] }
+            if (-not $l.Contains($name)) { $l.Add($name) }
+        }
+        return $l.ToArray()
+    }
+
     static [string[]] ServiceNames() {
         return [string[]]@('OfficeClickToRun', 'OfficeC2RClient', 'IntegratedOffice', 'AppVShNotify')
     }
@@ -5420,7 +5722,7 @@ class Cleaner {
         if ($ask) {
             foreach ($l in $s.Describe()) { [Ui]::Info($l) }
             $running = [ProcUtil]::Running([ProcUtil]::AppNames())
-            if ($running.Length -gt 0) { [Ui]::Warn('These Office programs are open and will be closed: ' + ($running -join ', ')) }
+            if ($running.Length -gt 0) { [Ui]::Warn('These Office programs are open and will be closed: ' + ([ProcUtil]::Friendly($running) -join ', ')) }
             if ((-not $c.DryRun) -and (-not [Ui]::Confirm('Remove ALL Office products listed above? Save and close your Office files first.', $c.Yes, $c.Interactive))) {
                 [Ui]::Warn('Cancelled. Nothing was changed.')
                 [EventBus]::Phase('clean', 'skip', 'Cancelled')
@@ -5428,6 +5730,8 @@ class Cleaner {
                 return $res
             }
         }
+        # so that "Choose for me" can install the same product again, also after a restart
+        if (-not $c.DryRun) { [OwnedOffice]::Remember($c.WorkDir, $s.C2RProducts) }
         $this.RestorePoint()
         if (-not $c.DryRun) { [ProcUtil]::Kill([ProcUtil]::AppNames()); Start-Sleep -Seconds 2 }
 
@@ -5534,17 +5838,32 @@ class Installer {
         $this.Watch = [RunWatch]::new($ctx)
     }
 
+    # '32' or '64'. What the person chose wins. Otherwise: 32-bit Windows needs 32-bit Office; a Click-to-Run
+    # Office that is still installed decides, because Microsoft's setup refuses to put 32-bit and 64-bit
+    # Office side by side; below 3.5 GB of memory 32-bit is lighter; everything else gets 64-bit.
+    static [string] ChooseEdition([string]$requested, [bool]$os64, [double]$ramGb, [string]$installedPlatform) {
+        if ($requested -ieq 'x86') { return '32' }
+        if ($requested -ieq 'x64') { return '64' }
+        if (-not $os64) { return '32' }
+        if ($installedPlatform -ieq 'x86') { return '32' }
+        if ($installedPlatform -ieq 'x64') { return '64' }
+        if ($ramGb -gt 0 -and $ramGb -lt 3.5) { return '32' }
+        return '64'
+    }
+
+    # x86 / x64 of the Click-to-Run Office that is installed right now, '' when there is none.
+    hidden [string] InstalledPlatform() {
+        if ($this.State.C2RProducts.Count -eq 0) { return '' }
+        return [string]$this.State.C2RPlatform
+    }
+
     hidden [string] PickArch() {
-        $a = $this.Ctx.Arch
-        $pick = '64'
-        if ($a -ieq 'x86') { $pick = '32' }
-        elseif ($a -ieq 'x64') { $pick = '64' }
-        elseif (-not [Environment]::Is64BitOperatingSystem) { $pick = '32' }
-        else {
+        $ram = 0.0
+        if ([Environment]::Is64BitOperatingSystem -and ($this.Ctx.Arch -inotmatch '^x(86|64)$')) {
             $os = [CimUtil]::First('Win32_OperatingSystem')
-            if ($null -ne $os -and (([double]$os.TotalVisibleMemorySize) / 1048576.0) -lt 3.5) { $pick = '32' }
+            if ($null -ne $os) { $ram = ([double]$os.TotalVisibleMemorySize) / 1048576.0 }
         }
-        return $pick
+        return [Installer]::ChooseEdition($this.Ctx.Arch, [Environment]::Is64BitOperatingSystem, $ram, $this.InstalledPlatform())
     }
 
     [OfficePlan] BuildPlan() {
@@ -5672,6 +5991,7 @@ class Installer {
         [Ui]::Info('Product   : ' + $plan.Product.Label + '  [' + $plan.Product.ProductId + ']')
         [Ui]::Info('Edition   : ' + $edText + '   Channel: ' + $plan.Channel + '   Language: ' + ($plan.Languages() -join ', '))
         [Ui]::Info('Apps      : ' + ($plan.AppLabels() -join ', '))
+        foreach ($bad in $plan.IgnoredLanguages()) { [Ui]::Warn('"' + $bad + '" is not a language code such as en-us, so it is left out.') }
         [EventBus]::Emit('summary', @{ product = $plan.Product.Label; productId = $plan.Product.ProductId; apps = $plan.AppLabels(); edition = $edText; channel = $plan.Channel; language = ($plan.Languages() -join ', ') })
         if (-not $plan.Product.Verified -and $plan.Product.Note) { [Ui]::Warn($plan.Product.Note) }
         if ($plan.Product.Family -eq '2019') { [Ui]::Warn('Office 2019 has no XLOOKUP, dynamic arrays or LET, and is out of support. Consider 2021, 2024 or Microsoft 365.') }
@@ -5680,6 +6000,19 @@ class Installer {
             else { [Ui]::Warn($x + ' is a separate product and needs its own licence.') }
         }
         [Ui]::Info('The tool installs the apps only. Activation is yours to do (sign in, or enter your licence in File > Account).')
+
+        # only reachable when the person chose the other bitness themselves: stop now, not after a long download
+        $have = $this.InstalledPlatform()
+        $want = 'x64'
+        if ($plan.Edition -eq '32') { $want = 'x86' }
+        if ($have -and ($have -ine $want)) {
+            $haveText = '64-bit'
+            if ($have -ieq 'x86') { $haveText = '32-bit' }
+            $r.Message = 'The Office already on this PC is ' + $haveText + ', and Microsoft''s installer cannot put ' + $edText + ' Office next to it. Choose ' + $haveText + ' under Version, or use Fix Office, which removes the old Office first.'
+            if ($c.Mode -eq 'Auto') { $r.Message = 'Part of the old ' + $haveText + ' Office is still on this PC, and Microsoft''s installer cannot put ' + $edText + ' Office next to it. Restart Windows and run Fix Office again, or choose ' + $haveText + ' under Version.' }
+            [Ui]::Fail($r.Message)
+            return $r
+        }
 
         if (-not $this.SpaceOk()) {
             if (-not $c.Force) {
@@ -6145,15 +6478,61 @@ class TemplateScanner {
         return @{ Functions = $counts; Needs = $needs; MaxRank = $max }
     }
 
+    # Small parts of the package (tables, workbook, metadata), read up to 20 million characters.
     hidden static [string] ReadEntry([object]$entry) {
-        $text = ''
+        $sb = [System.Text.StringBuilder]::new()
         $sr = [System.IO.StreamReader]::new($entry.Open())
-        try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
-        return $text
+        try {
+            $buf = New-Object char[] 65536
+            while ($sb.Length -lt 20000000) {
+                $n = $sr.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                [void]$sb.Append($buf, 0, $n)
+            }
+        }
+        finally { $sr.Dispose() }
+        return $sb.ToString()
+    }
+
+    # A worksheet is read piece by piece, so a very large sheet (or a damaged file that unpacks to gigabytes)
+    # never has to fit in memory. Each piece repeats the last 64K characters of the one before; a match is
+    # taken from the piece where it starts before that repeated tail, so nothing is counted twice and no
+    # formula (Excel allows 8,192 characters) is cut in half. Returns $false when the sheet was too large to
+    # read to the end (more than 500 million characters, or more than a million formulas).
+    hidden static [bool] ScanSheet([object]$entry, [System.Collections.Generic.List[string]]$formulas, [hashtable]$res) {
+        $overlap = 65536
+        $limit = [long]500000000
+        $read = [long]0
+        $carry = ''
+        $complete = $true
+        $sr = [System.IO.StreamReader]::new($entry.Open())
+        try {
+            $buf = New-Object char[] 4194304
+            while ($true) {
+                $n = $sr.Read($buf, 0, $buf.Length)
+                $last = ($n -le 0)
+                if (-not $last) {
+                    $read += $n
+                    if ($read -gt $limit) { $complete = $false; $last = $true }
+                }
+                $text = $carry
+                if ($n -gt 0) { $text = $carry + [string]::new($buf, 0, $n) }
+                $cut = $text.Length
+                if (-not $last) { $cut = [Math]::Max(0, $text.Length - $overlap) }
+                foreach ($m in [regex]::Matches($text, '<f(?:\s[^>]*)?>([^<]+)</f>')) { if ($m.Index -lt $cut) { $formulas.Add($m.Groups[1].Value) } }
+                foreach ($m in [regex]::Matches($text, '<formula[12]?>([^<]+)</formula[12]?>')) { if ($m.Index -lt $cut) { $formulas.Add($m.Groups[1].Value) } }
+                foreach ($m in [regex]::Matches($text, '<c\s[^>]*\bcm="1"')) { if ($m.Index -lt $cut) { $res.DynamicCells++ } }
+                if ($formulas.Count -gt 1000000) { $complete = $false; break }
+                if ($last) { break }
+                $carry = $text.Substring($cut)
+            }
+        }
+        finally { $sr.Dispose() }
+        return $complete
     }
 
     static [hashtable] Scan([string]$path) {
-        $res = @{ Ok = $false; Error = ''; Sheets = 0; Formulas = 0; DynamicCells = 0; Metadata = $false; Macros = $false; Functions = @{}; Needs = @{}; MaxRank = 0 }
+        $res = @{ Ok = $false; Error = ''; Sheets = 0; Formulas = 0; DynamicCells = 0; Metadata = $false; Macros = $false; Partial = $false; Functions = @{}; Needs = @{}; MaxRank = 0 }
         if (-not [System.IO.File]::Exists($path)) { $res.Error = 'File not found.'; return $res }
         $zip = $null
         try {
@@ -6161,13 +6540,9 @@ class TemplateScanner {
             $formulas = [System.Collections.Generic.List[string]]::new()
             foreach ($e in $zip.Entries) {
                 $name = [string]$e.FullName
-                if ($e.Length -gt 400000000) { continue }
                 if ($name -match '^xl/worksheets/[^/]+\.xml$') {
                     $res.Sheets++
-                    $xml = [TemplateScanner]::ReadEntry($e)
-                    foreach ($m in [regex]::Matches($xml, '<f(?:\s[^>]*)?>([^<]+)</f>')) { $formulas.Add($m.Groups[1].Value) }
-                    foreach ($m in [regex]::Matches($xml, '<formula[12]?>([^<]+)</formula[12]?>')) { $formulas.Add($m.Groups[1].Value) }
-                    $res.DynamicCells += [regex]::Matches($xml, '<c\s[^>]*\bcm="1"').Count
+                    if (-not [TemplateScanner]::ScanSheet($e, $formulas, $res)) { $res.Partial = $true }
                 }
                 elseif ($name -match '^xl/tables/[^/]+\.xml$') {
                     $xml = [TemplateScanner]::ReadEntry($e)
@@ -6208,6 +6583,7 @@ class TemplateScanner {
         if (-not $res.Ok) { $l.Add('Could not read the workbook: ' + [string]$res.Error); return $l.ToArray() }
         $l.Add('File: ' + $fileName)
         $l.Add('Worksheets: ' + [string]$res.Sheets + '   Formulas found: ' + [string]$res.Formulas + '   Dynamic-array cells: ' + [string]$res.DynamicCells)
+        if ($res.Partial) { $l.Add('A worksheet was too large to read to the end, so formulas near its end may be missing from this result.') }
         if ($res.Macros) { $l.Add('Contains VBA macros (.xlsm): macros must be allowed; this scan cannot judge their needs.') }
         $needs = $res.Needs
         if ($needs.Count -gt 0) {
@@ -6918,6 +7294,11 @@ class LaunchOptions {
     [bool] $Force = $false
     [string] $Demo = ''
     [bool] $DemoFast = $false
+    # what "Choose for me" means on this PC (see OwnedOffice), and what is there now
+    [string] $AutoProduct = 'M365-Home'
+    [string] $AutoSource = ''
+    [string[]] $Installed = @()
+    [string[]] $OpenApps = @()
 
     [string] Headline() {
         switch ($this.Action) {
@@ -6940,9 +7321,17 @@ class LaunchOptions {
 
     [bool] NeedsApps() { return (@('Auto', 'Install', 'Verify') -contains $this.Action) }
 
-    [string] ProductLabel() {
+    [string] ProductKey() {
         $key = $this.Product
-        if ([string]::IsNullOrWhiteSpace($key) -or $key -ieq 'Auto') { $key = 'M365-Home' }
+        if ([string]::IsNullOrWhiteSpace($key) -or $key -ieq 'Auto') {
+            $key = $this.AutoProduct
+            if ([string]::IsNullOrWhiteSpace($key)) { $key = 'M365-Home' }
+        }
+        return $key
+    }
+
+    [string] ProductLabel() {
+        $key = $this.ProductKey()
         $p = [Catalog]::Find($key)
         if ($null -eq $p) { return $this.Product }
         return $p.Label
@@ -6964,10 +7353,10 @@ class LaunchOptions {
         if ($this.IsDemo()) { return 'Plays a scripted demo. Nothing on this PC is changed.' }
         $what = ''
         switch ($this.Action) {
-            'Auto' { $what = 'Check this PC, remove the old Office if there is one, install ' + $this.ProductLabel() + ' (' + $this.AppsLabel() + '), then check the result.' }
+            'Auto' { $what = 'Check this PC, remove the old Office if there is one, install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', then check the result.' }
             'Diagnose' { $what = 'Collect a health report about Windows, hardware, security software and Office. Nothing is changed.' }
             'Clean' { $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.' }
-            'Install' { $what = 'Install ' + $this.ProductLabel() + ' (' + $this.AppsLabel() + ') without removing anything first.' }
+            'Install' { $what = 'Install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', without removing anything first.' }
             'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed and start.' }
             'ScanTemplate' { $what = 'Read the Excel file and report the Office version it needs.' }
         }
@@ -6988,8 +7377,8 @@ class LaunchOptions {
             if ($null -eq $prod -or -not $prod.Standalone) { $p.Add('Pick at least one app.') }
         }
         $lang = ([string]$this.Language -replace '\s', '')
-        if ($lang.Length -eq 0) { $p.Add('Type a language such as en-us, or choose "same as Windows".') }
-        elseif ($lang -notmatch '^(?i)(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,3})(,(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,3}))*$') {
+        if ($lang.Length -eq 0) { $p.Add('Type a language such as en-us, or choose "Same as Windows".') }
+        elseif ($lang -notmatch '^(?i)(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,2})(,(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,2}))*$') {
             $p.Add('"' + $this.Language + '" does not look like a language id. Examples: en-us, fr-fr, de-de, or several separated by commas.')
         }
         if (-not [string]::IsNullOrWhiteSpace($this.TemplatePath)) {
@@ -7013,13 +7402,42 @@ class LaunchOptions {
             $lines.Add('  ' + [string]$n + '. Download and install ' + $this.ProductLabel() + ': ' + $this.AppsLabel()); $n++
             $lines.Add('  ' + [string]$n + '. Check that the apps are really there'); $n++
         }
+        foreach ($n in $this.Warnings()) { $lines.Add(''); $lines.Add($n) }
         $lines.Add('')
         if ($this.Action -eq 'Clean') { $lines.Add('This usually takes 10 to 30 minutes.') }
-        else { $lines.Add('This usually takes 30 to 90 minutes, longer on a slow PC or connection.') }
+        else {
+            $lines.Add('This usually takes 30 to 90 minutes, longer on a slow PC or connection.')
+            $lines.Add('It downloads about 3 GB from Microsoft. If you pay for mobile data by the GB, use Wi-Fi.')
+        }
         $lines.Add('Save and close your Office files first. Keep the PC plugged in and do not close the lid.')
         $lines.Add('OfficeRescue never activates or licenses Office; you do that yourself afterwards.')
         if ($this.Force) { $lines.Add(''); $lines.Add('"Try anyway" is on: safety checks that would normally stop the run are skipped.') }
         return ($lines.ToArray() -join [Environment]::NewLine)
+    }
+
+    # Things the person should know before saying yes, from what is on this PC right now.
+    [string[]] Warnings() {
+        $w = [System.Collections.Generic.List[string]]::new()
+        if (-not $this.ChangesSystem()) { return $w.ToArray() }
+        $removes = (@('Auto', 'Clean') -contains $this.Action)
+        if ($removes -and $this.OpenApps.Length -gt 0) {
+            $w.Add('Open now: ' + ($this.OpenApps -join ', ') + '. OfficeRescue closes them, and anything not saved in them is lost. Save your work first.')
+        }
+        $have = [Catalog]::Owned($this.Installed)
+        if ($this.Action -eq 'Auto' -and $have -and ($have -ine $this.ProductKey())) {
+            $old = [string]([Catalog]::Find($have)).Label
+            $w.Add('This PC has ' + $old + ' now, and it is replaced by ' + $this.ProductLabel() + '. If ' + $old + ' was bought once (not a subscription), choose it under Product instead, or the new one may not activate.')
+        }
+        if ($removes) {
+            foreach ($a in @('Visio', 'Project')) {
+                $there = $false
+                foreach ($id in $this.Installed) { if ($id -match ('^(?i)' + $a)) { $there = $true } }
+                if (-not $there) { continue }
+                if ($this.Action -eq 'Clean') { $w.Add($a + ' is on this PC and is removed too.') }
+                elseif ($this.AddOns -notcontains $a) { $w.Add($a + ' is on this PC and is removed too. Tick ' + $a + ' under Extra products to install it again.') }
+            }
+        }
+        return $w.ToArray()
     }
 
     [string[]] ToArgs([string]$scriptPath, [string]$cancelFile, [string]$workDir, [string]$outDir, [int]$parentPid) {
@@ -7173,7 +7591,7 @@ class EngineRunner {
         if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             try {
                 $psi = New-Object System.Diagnostics.ProcessStartInfo
-                $psi.FileName = 'taskkill.exe'
+                $psi.FileName = [NativeProc]::Sys32('taskkill.exe')
                 $psi.Arguments = '/PID ' + [string]$this.Proc.Id + ' /T /F'
                 $psi.UseShellExecute = $false
                 $psi.CreateNoWindow = $true
@@ -7263,6 +7681,9 @@ class GuiController {
         if ($o.ChangesSystem() -and (-not $this.Ctx.IsAdmin)) {
             $this.View.Notify('Administrator rights needed', 'Removing or installing Office needs administrator rights. Close this window, start OfficeRescue again and answer Yes when Windows asks.')
             return $false
+        }
+        if ($o.ChangesSystem() -and [EnvUtil]::OnWindows()) {
+            try { $o.OpenApps = [ProcUtil]::Friendly([ProcUtil]::Running([ProcUtil]::AppNames())) } catch { }
         }
         $ask = $o.Confirmation()
         if ($ask.Length -gt 0) {
@@ -7799,7 +8220,7 @@ class GuiXaml {
                     <ComboBox x:Name="ArchBox" Padding="8,6"/>
                   </StackPanel>
                 </Grid>
-                <TextBlock Text="MatchOS means the same language as Windows. You can also type ids such as en-us,fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0"/>
+                <TextBlock Text="Most people keep Same as Windows. For another language, pick it or type its code, such as fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0" TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
 
@@ -8258,6 +8679,7 @@ class WpfView : GuiView {
     [bool] $RelaunchRequested = $false
     [string] $LastFault = ''
     [datetime] $LastFaultAt = [datetime]::MinValue
+    [OwnedOffice] $Owned = $null
 
     WpfView([Ctx]$ctx) {
         $this.Ctx = $ctx
@@ -8347,7 +8769,8 @@ class WpfView : GuiView {
     hidden [void] FillChoices() {
         # products, grouped
         $box = $this.N['ProductBox']
-        [void]$box.Items.Add($this.MakeItem('Choose for me: Microsoft 365 apps (recommended)', 'Auto', $true))
+        $this.Owned = [OwnedOffice]::Read($this.Ctx.WorkDir)
+        [void]$box.Items.Add($this.MakeItem([WpfView]::AutoLabel($this.Owned), 'Auto', $true))
         $group = ''
         foreach ($p in [Catalog]::All()) {
             if ($p.Group -ne $group) {
@@ -8375,10 +8798,10 @@ class WpfView : GuiView {
 
         # language: any id can be typed, these are the common ones
         $lb = $this.N['LangBox']
-        foreach ($l in @('MatchOS', 'en-us', 'en-gb', 'fr-fr', 'de-de', 'es-es', 'es-mx', 'it-it', 'pt-br', 'pt-pt', 'nl-nl', 'pl-pl', 'sv-se', 'tr-tr', 'ru-ru', 'ar-sa', 'he-il', 'hi-in', 'ur-pk', 'ja-jp', 'ko-kr', 'zh-cn', 'zh-tw')) {
+        foreach ($l in @([WpfView]::SameAsWindows(), 'en-us', 'en-gb', 'fr-fr', 'de-de', 'es-es', 'es-mx', 'it-it', 'pt-br', 'pt-pt', 'nl-nl', 'pl-pl', 'sv-se', 'tr-tr', 'ru-ru', 'ar-sa', 'he-il', 'hi-in', 'ur-pk', 'ja-jp', 'ko-kr', 'zh-cn', 'zh-tw')) {
             [void]$lb.Items.Add($l)
         }
-        $lb.Text = 'MatchOS'
+        $lb.Text = [WpfView]::SameAsWindows()
 
         # version (bitness)
         $ab = $this.N['ArchBox']
@@ -8386,6 +8809,25 @@ class WpfView : GuiView {
         [void]$ab.Items.Add($this.MakeItem('64-bit', 'x64', $true))
         [void]$ab.Items.Add($this.MakeItem('32-bit', 'x86', $true))
         $ab.SelectedIndex = 0
+    }
+
+    # The first entry of the product list says what "Choose for me" will install on this PC.
+    static [string] AutoLabel([OwnedOffice]$owned) {
+        if ($null -eq $owned) { return 'Choose for me: Microsoft 365 apps (recommended)' }
+        $src = $owned.ChoiceSource()
+        if (-not $src) { return 'Choose for me: Microsoft 365 apps (recommended)' }
+        $label = [string]([Catalog]::Find($owned.Choice())).Label
+        if ($src -eq 'installed') { return ('Choose for me: ' + $label + ', the Office on this PC') }
+        return ('Choose for me: ' + $label + ', the Office this PC had')
+    }
+
+    # What the language box shows for MatchOS, the Office Deployment Tool's word for "same as Windows".
+    static [string] SameAsWindows() { return 'Same as Windows' }
+
+    static [string] LanguageId([string]$shown) {
+        $t = ([string]$shown).Trim()
+        if ($t -ieq [WpfView]::SameAsWindows() -or $t -ieq 'Same as Windows (recommended)') { return 'MatchOS' }
+        return $t
     }
 
     hidden [object] MenuEntry([string]$header, [string]$key) {
@@ -8523,7 +8965,12 @@ class WpfView : GuiView {
         if ($this.N['AddVisio'].IsChecked -eq $true) { $add.Add('Visio') }
         if ($this.N['AddProject'].IsChecked -eq $true) { $add.Add('Project') }
         $o.AddOns = $add.ToArray()
-        $o.Language = ([string]$this.N['LangBox'].Text).Trim()
+        $o.Language = [WpfView]::LanguageId([string]$this.N['LangBox'].Text)
+        if ($null -ne $this.Owned) {
+            $o.AutoProduct = $this.Owned.Choice()
+            $o.AutoSource = $this.Owned.ChoiceSource()
+            $o.Installed = $this.Owned.Installed
+        }
         $o.Architecture = $this.TagOf('ArchBox', 'Auto')
         $o.TemplatePath = ([string]$this.N['TemplateBox'].Text).Trim().Trim([char]'"')
         $o.DryRun = ($this.N['OptPreview'].IsChecked -eq $true)
@@ -8552,6 +8999,7 @@ class WpfView : GuiView {
     hidden [void] ApplyProduct([string]$key) {
         $p = $null
         if ($key -ine 'Auto') { $p = [Catalog]::Find($key) }
+        elseif ($null -ne $this.Owned -and $this.Owned.ChoiceSource()) { $p = [Catalog]::Find($this.Owned.Choice()) }
         $this.Quiet = $true
         try {
             foreach ($k in $this.AppOrder) {
@@ -8759,7 +9207,7 @@ class WpfView : GuiView {
     hidden [void] OpenFolder([string]$file) {
         try {
             if ($file.Length -gt 0 -and [System.IO.File]::Exists($file)) {
-                Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $file + '"')
+                Start-Process -FilePath ([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'explorer.exe')) -ArgumentList ('/select,"' + $file + '"')
                 return
             }
             $dir = [string]$this.Ctl.Model.OutDir
@@ -8768,7 +9216,7 @@ class WpfView : GuiView {
                 $this.Notify('No reports folder yet', 'OfficeRescue has not written a report on this PC yet.')
                 return
             }
-            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $dir + '"')
+            Start-Process -FilePath ([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'explorer.exe')) -ArgumentList ('"' + $dir + '"')
         }
         catch { $this.Notify('The folder could not be opened', $_.Exception.Message) }
     }
@@ -8825,6 +9273,13 @@ class WpfView : GuiView {
         $this.Vis('HomePage', $true)
         $this.Win.Title = 'OfficeRescue'
         $this.LastProduct = '?'
+        # a run may have removed or installed Office, so look again at what "Choose for me" means now
+        try {
+            $this.Owned = [OwnedOffice]::Read($this.Ctx.WorkDir)
+            $first = $this.N['ProductBox'].Items[0]
+            if ($null -ne $first) { $first.Content = [WpfView]::AutoLabel($this.Owned) }
+        }
+        catch { }
         $this.UpdateTaskbar('None', 0.0)
         $this.SyncHome()
     }
@@ -9732,6 +10187,7 @@ class SelfTest {
         $tmpDir = [System.IO.Path]::GetTempPath()
         $good = [System.IO.Path]::Combine($tmpDir, 'officerescue-selftest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
         $bad = [System.IO.Path]::Combine($tmpDir, 'officerescue-selftest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+        $big = [System.IO.Path]::Combine($tmpDir, 'officerescue-selftest-' + [guid]::NewGuid().ToString('N') + '.xlsx')
         try {
             $za = $zt::Open($good, 'Create')
             try {
@@ -9751,6 +10207,20 @@ class SelfTest {
             $lines = [string[]]@([TemplateScanner]::Lines($res, 'sample.xlsx'))
             [SelfTest]::Has('report names the minimum edition', ($lines -join "`n"), 'Excel 2024')
 
+            # a sheet of about 10 million characters is read in pieces: every formula counted once, none lost
+            $sb = [System.Text.StringBuilder]::new()
+            [void]$sb.Append('<worksheet><sheetData><row r="1">')
+            $filler = ('<c r="Z1"><v>123456789</v></c>' * 170)
+            for ($i = 0; $i -lt 2000; $i++) { [void]$sb.Append('<c r="A1" cm="1"><f>_xlfn.XLOOKUP(' + [string]$i + ',A:A,B:B)</f><v>1</v></c>').Append($filler) }
+            [void]$sb.Append('</row></sheetData></worksheet>')
+            $za = $zt::Open($big, 'Create')
+            try { [SelfTest]::AddEntry($za, 'xl/worksheets/sheet1.xml', $sb.ToString()) } finally { $za.Dispose() }
+            $res4 = [TemplateScanner]::Scan($big)
+            [SelfTest]::Check('a large sheet is read', [bool]$res4.Ok, [string]$res4.Error)
+            [SelfTest]::Eq('...every formula in it is counted exactly once', $res4.Formulas, 2000)
+            [SelfTest]::Eq('...and every dynamic-array cell', $res4.DynamicCells, 2000)
+            [SelfTest]::Check('...and it is not reported as cut short', (-not [bool]$res4.Partial), '')
+
             [System.IO.File]::WriteAllText($bad, 'this is not a zip file')
             $res2 = [TemplateScanner]::Scan($bad)
             [SelfTest]::Check('a corrupt file is reported, not thrown', ((-not [bool]$res2.Ok) -and ([string]$res2.Error).Length -gt 0), '')
@@ -9758,7 +10228,7 @@ class SelfTest {
             [SelfTest]::Check('a missing file is reported', ((-not [bool]$res3.Ok) -and ([string]$res3.Error).Length -gt 0), '')
         }
         finally {
-            foreach ($p in @($good, $bad)) {
+            foreach ($p in @($good, $bad, $big)) {
                 try { if ([System.IO.File]::Exists($p)) { [System.IO.File]::Delete($p) } } catch { }
             }
         }
@@ -9892,6 +10362,128 @@ class SelfTest {
         [SelfTest]::Check('a work folder that is not clearly ours is not trusted', (-not [FsClean]::Allowed('C:\Temp\anything', $c)), '')
     }
 
+    # the work folder: only a folder that no other account can change is used (see WorkFolder)
+    static [void] TestWorkFolder() {
+        [Ui]::Step('Work folder: only a folder that other accounts cannot change is used')
+        $me = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        $t = [WorkFolder]::TrustedSids($me)
+        $admins = 'Allow;S-1-5-32-544;2032127'
+        $system = 'Allow;S-1-5-18;2032127'
+        [SelfTest]::Eq('owned by Administrators, only Administrators and SYSTEM can change it', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, $system), $false, $t), '')
+        [SelfTest]::Eq('owned by SYSTEM is fine', [WorkFolder]::Problem('S-1-5-18', [string[]]@($admins), $false, $t), '')
+        [SelfTest]::Eq('owned by the account OfficeRescue runs as is fine', [WorkFolder]::Problem($me, [string[]]@($admins), $false, $t), '')
+        [SelfTest]::Has('owned by another account is refused', [WorkFolder]::Problem('S-1-5-21-9-9-9-1002', [string[]]@($admins), $false, $t), 'belongs to another account')
+        [SelfTest]::Eq('Users may read and run', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, 'Allow;S-1-5-32-545;1179817'), $false, $t), '')
+        [SelfTest]::Has('Users may not add files', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, 'Allow;S-1-5-32-545;2'), $false, $t), 'another account can change it')
+        [SelfTest]::Has('Authenticated Users may not add folders (the ProgramData default)', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('Allow;S-1-5-11;4'), $false, $t), 'S-1-5-11')
+        [SelfTest]::Has('CREATOR OWNER with full control is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('Allow;S-1-3-0;268435456'), $false, $t), 'S-1-3-0')
+        [SelfTest]::Has('Everyone with Modify is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('Allow;S-1-1-0;1245631'), $false, $t), 'S-1-1-0')
+        [SelfTest]::Eq('an entry that denies writing is not a problem', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins, 'Deny;S-1-1-0;278'), $false, $t), '')
+        [SelfTest]::Has('a link to another place is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@($admins), $true, $t), 'link')
+        [SelfTest]::Has('an owner that cannot be read is refused', [WorkFolder]::Problem('', [string[]]@($admins), $false, $t), 'owner')
+        [SelfTest]::Has('a permission that cannot be read is refused', [WorkFolder]::Problem('S-1-5-32-544', [string[]]@('garbage'), $false, $t), 'could not be read')
+
+        if (-not ([EnvUtil]::OnWindows() -and [WorkFolder]::IsAdmin())) {
+            [Ui]::Info('(the tests on real folders need Windows and administrator rights and are skipped here)')
+            return
+        }
+        $base = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-wf-' + [guid]::NewGuid().ToString('N'))
+        try {
+            [void][System.IO.Directory]::CreateDirectory($base)
+            $self = [WorkFolder]::TrustedSids([WorkFolder]::CurrentSid())
+            $fresh = [System.IO.Path]::Combine($base, 'OfficeRescue')
+            [SelfTest]::Eq('a new folder is made', [WorkFolder]::CreateSecure($fresh), '')
+            [SelfTest]::Eq('...and nobody else can change it', [WorkFolder]::Check($fresh, $self), '')
+            $sec = [WorkFolder]::Read($fresh)
+            [SelfTest]::Eq('...it has exactly two permission entries', $sec.Aces.Length, 2)
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fresh, 'install.xml'), 'x')
+            [SelfTest]::Eq('...files made inside it by OfficeRescue are fine', [WorkFolder]::Check($fresh, $self), '')
+
+            $open = [System.IO.Path]::Combine($base, 'Open\OfficeRescue')
+            [void][System.IO.Directory]::CreateDirectory($open)
+            $r = [NativeProc]::Run([NativeProc]::Sys32('icacls.exe'), @($open, '/grant', '*S-1-5-32-545:(OI)(CI)M'), 30)
+            [SelfTest]::Check('a folder that Users can change is recognised', ([WorkFolder]::Check($open, $self)).Contains('S-1-5-32-545'), $r.Combined())
+            $res = [WorkFolder]::Prepare($open)
+            [SelfTest]::Eq('...it is replaced by a safe one', [string]$res.Problem, '')
+            [SelfTest]::Eq('...at the same place', [string]$res.Path, $open)
+            [SelfTest]::Eq('...which nobody else can change', [WorkFolder]::Check($open, $self), '')
+            $aside = @([System.IO.Directory]::GetDirectories([System.IO.Path]::GetDirectoryName($open), 'OfficeRescue.untrusted-*'))
+            [SelfTest]::Eq('...and the old one is kept aside, untouched', $aside.Count, 1)
+            [SelfTest]::Check('...and the reason is noted', ($res.Notes.Count -ge 1), '')
+
+            $linked = [System.IO.Path]::Combine($base, 'Linked\OfficeRescue')
+            [void][System.IO.Directory]::CreateDirectory($linked)
+            $target = [System.IO.Path]::Combine($base, 'Target')
+            [void][System.IO.Directory]::CreateDirectory($target)
+            $j = [NativeProc]::Run([NativeProc]::Sys32('cmd.exe'), @('/c', 'mklink', '/J', [System.IO.Path]::Combine($linked, 'odt'), $target), 30)
+            if ($j.Ok()) {
+                [SelfTest]::Has('a link inside the work folder is recognised', [WorkFolder]::Check($linked, $self), 'link')
+                try { [System.IO.Directory]::Delete([System.IO.Path]::Combine($linked, 'odt')) } catch { }
+            }
+            else { [Ui]::Info('(could not make a test link: ' + $j.Combined() + ')') }
+            [SelfTest]::Check('...and the folder it pointed to was not touched', [System.IO.Directory]::Exists($target), '')
+        }
+        finally {
+            try { [void][NativeProc]::Run([NativeProc]::Sys32('icacls.exe'), @($base, '/reset', '/t', '/c', '/q'), 60) } catch { }
+            try { if ([System.IO.Directory]::Exists($base)) { [System.IO.Directory]::Delete($base, $true) } } catch { }
+        }
+    }
+
+    # what gets installed when the person lets OfficeRescue choose
+    static [void] TestChoices() {
+        [Ui]::Step('Choices: product, 32 or 64-bit, app names')
+        [SelfTest]::Eq('64-bit on a normal 64-bit PC', [Installer]::ChooseEdition('Auto', $true, 8.0, ''), '64')
+        [SelfTest]::Eq('32-bit on 32-bit Windows', [Installer]::ChooseEdition('Auto', $false, 8.0, ''), '32')
+        [SelfTest]::Eq('32-bit when the Office still installed is 32-bit', [Installer]::ChooseEdition('Auto', $true, 16.0, 'x86'), '32')
+        [SelfTest]::Eq('64-bit when the Office still installed is 64-bit, even with little memory', [Installer]::ChooseEdition('Auto', $true, 2.0, 'x64'), '64')
+        [SelfTest]::Eq('32-bit with little memory and no Office', [Installer]::ChooseEdition('Auto', $true, 2.0, ''), '32')
+        [SelfTest]::Eq('the person''s choice wins (x86)', [Installer]::ChooseEdition('x86', $true, 16.0, 'x64'), '32')
+        [SelfTest]::Eq('the person''s choice wins (x64)', [Installer]::ChooseEdition('x64', $true, 2.0, 'x86'), '64')
+        [SelfTest]::Eq('unknown memory counts as enough', [Installer]::ChooseEdition('', $true, 0.0, ''), '64')
+
+        [SelfTest]::Eq('owned: a one-time-purchase suite is found', [Catalog]::Owned([string[]]@('HomeStudent2021Retail')), '2021-Home')
+        [SelfTest]::Eq('owned: the suite counts before Visio and language packs', [Catalog]::Owned([string[]]@('VisioPro2021Retail', 'LanguagePack', 'HomeBusiness2024Retail')), '2024-HomeBusiness')
+        [SelfTest]::Eq('owned: the suite counts before a single app', [Catalog]::Owned([string[]]@('Excel2021Retail', 'Professional2021Retail')), '2021-Pro')
+        [SelfTest]::Eq('owned: a single app alone is found', [Catalog]::Owned([string[]]@('Word2024Retail')), '2024-Word')
+        [SelfTest]::Eq('owned: Microsoft 365 is found', [Catalog]::Owned([string[]]@('O365HomePremRetail')), 'M365-Home')
+        [SelfTest]::Eq('owned: an id that is not in the catalog is not guessed', [Catalog]::Owned([string[]]@('HomeStudentRetail', 'OneNoteFreeRetail')), '')
+        [SelfTest]::Eq('owned: nothing', [Catalog]::Owned([string[]]@()), '')
+
+        [SelfTest]::Eq('ids are read from the registry text', ([OwnedOffice]::Parse('HomeStudent2021Retail, VisioPro2021Retail,,') -join '|'), 'HomeStudent2021Retail|VisioPro2021Retail')
+        [SelfTest]::Eq('...a comment line is ignored', ([OwnedOffice]::Parse("# removed on 2026-12-15`r`nHomeBusiness2021Retail`r`n") -join '|'), 'HomeBusiness2021Retail')
+        [SelfTest]::Eq('...junk is dropped', ([OwnedOffice]::Parse('Home Student;2021, <x>, Word2024Retail') -join '|'), 'Word2024Retail')
+        $o = [OwnedOffice]::new()
+        [SelfTest]::Eq('nothing known: Microsoft 365', $o.Choice(), 'M365-Home')
+        [SelfTest]::Eq('...and no source', $o.ChoiceSource(), '')
+        $o.Removed = [string[]]@('HomeStudent2021Retail')
+        [SelfTest]::Eq('after a removal (and a restart): the same product again', $o.Choice(), '2021-Home')
+        [SelfTest]::Eq('...from the note OfficeRescue kept', $o.ChoiceSource(), 'removed')
+        $o.Installed = [string[]]@('O365HomePremRetail', 'VisioProRetail')
+        [SelfTest]::Eq('what is installed now comes first', $o.Choice(), 'M365-Home')
+        [SelfTest]::Eq('...and is named as installed', $o.ChoiceSource(), 'installed')
+        [SelfTest]::Eq('Visio is noticed among the installed products', ($o.InstalledAddOns() -join ','), 'Visio')
+        $dir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-owned-' + [guid]::NewGuid().ToString('N'))
+        try {
+            [void][System.IO.Directory]::CreateDirectory($dir)
+            [OwnedOffice]::Remember($dir, [string[]]@('HomeBusiness2021Retail', 'LanguagePack'))
+            $back = [OwnedOffice]::Read($dir)
+            [SelfTest]::Eq('the note of removed products is read back', ($back.Removed -join '|'), 'HomeBusiness2021Retail|LanguagePack')
+        }
+        finally { try { [System.IO.Directory]::Delete($dir, $true) } catch { } }
+
+        $pl = [OfficePlan]::new()
+        $pl.Language = 'en-us, english, fr-fr'
+        [SelfTest]::Eq('a word that is not a language code is left out', ($pl.Languages() -join ','), 'en-us,fr-fr')
+        [SelfTest]::Eq('...and is reported', ($pl.IgnoredLanguages() -join ','), 'english')
+        [SelfTest]::Eq('the window accepts the same codes as the engine', ([LaunchOptions]::new()).Problems().Length, 0)
+        $lo = [LaunchOptions]::new()
+        $lo.Language = 'zh-hans-cn-x'
+        [SelfTest]::Check('...and refuses a code the engine would leave out', ($lo.Problems().Length -ge 1), '')
+
+        [SelfTest]::Eq('program names become app names', ([ProcUtil]::Friendly([string[]]@('WINWORD', 'excel', 'POWERPNT', 'ONENOTE', 'ONENOTEM')) -join ', '), 'Word, Excel, PowerPoint, OneNote')
+        [SelfTest]::Eq('...an unknown name is kept', ([ProcUtil]::Friendly([string[]]@('Something')) -join ', '), 'Something')
+    }
+
     # the installed layout: reports stay out of Program Files, and the shortcut points at the launcher
     static [void] TestInstalledLayout() {
         [Ui]::Step('Installed layout (Program Files)')
@@ -9956,6 +10548,8 @@ class SelfTest {
                 'Diagnoser' { [SelfTest]::TestDiagnoser() }
                 'Safety' { [SelfTest]::TestSafety() }
                 'Installed' { [SelfTest]::TestInstalledLayout() }
+                'WorkFolder' { [SelfTest]::TestWorkFolder() }
+                'Choices' { [SelfTest]::TestChoices() }
                 'Args' { [GuiSelfTest]::TestArgs() }
                 'EventLines' { [GuiSelfTest]::TestEventLines() }
                 'Model' { [GuiSelfTest]::TestModel() }
@@ -9975,7 +10569,7 @@ class SelfTest {
         [SelfTest]::Passed = 0
         [SelfTest]::Failed = 0
         [Ui]::Head('Self-test: logic only, nothing on this PC is changed')
-        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
+        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'WorkFolder', 'Choices', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
             [SelfTest]::Group($g)
         }
         [Ui]::Line('', '')
@@ -10220,6 +10814,39 @@ class GuiSelfTest {
         $o.Demo = 'Success'
         [SelfTest]::Check('a demo changes nothing', (-not $o.ChangesSystem()), '')
         $o.Demo = ''
+
+        # what is on this PC shapes the question
+        [SelfTest]::Lacks('the summary has no double brackets', $o.Summary(), ') (')
+        [SelfTest]::Has('...the data it downloads', $o.Confirmation(), 'about 3 GB')
+        $o.OpenApps = [string[]]@('Word', 'Excel')
+        [SelfTest]::Has('open apps are named before they are closed', $o.Confirmation(), 'Open now: Word, Excel')
+        $o.OpenApps = [string[]]@()
+        $o.AutoProduct = '2021-Home'
+        $o.AutoSource = 'installed'
+        $o.Installed = [string[]]@('HomeStudent2021Retail', 'VisioPro2021Retail')
+        [SelfTest]::Eq('"Choose for me" is the Office on this PC', $o.ProductLabel(), [Catalog]::Find('2021-Home').Label)
+        [SelfTest]::Lacks('...so nothing is said about replacing it', $o.Confirmation(), 'replaced by')
+        [SelfTest]::Has('Visio on this PC is mentioned', $o.Confirmation(), 'Tick Visio')
+        $o.AddOns = [string[]]@('Visio')
+        [SelfTest]::Lacks('...not when Visio is ticked', $o.Confirmation(), 'Tick Visio')
+        $o.AddOns = [string[]]@()
+        $o.Product = 'M365-Home'
+        [SelfTest]::Has('replacing a bought Office with a subscription is pointed out', $o.Confirmation(), 'replaced by')
+        $o.Action = 'Clean'
+        [SelfTest]::Has('Remove says Visio goes too', $o.Confirmation(), 'Visio is on this PC and is removed too.')
+        [SelfTest]::Lacks('...and nothing about downloading', $o.Confirmation(), 'about 3 GB')
+        $o.Action = 'Diagnose'
+        [SelfTest]::Eq('a check warns about nothing', $o.Warnings().Length, 0)
+        $o = [LaunchOptions]::new()
+        [SelfTest]::Eq('"Same as Windows" means MatchOS', [WpfView]::LanguageId(' Same as Windows '), 'MatchOS')
+        [SelfTest]::Eq('...a typed id stays as it is', [WpfView]::LanguageId('fr-fr'), 'fr-fr')
+        [SelfTest]::Has('the list says when nothing is known', [WpfView]::AutoLabel([OwnedOffice]::new()), 'Microsoft 365')
+        $own = [OwnedOffice]::new()
+        $own.Installed = [string[]]@('HomeBusiness2024Retail')
+        [SelfTest]::Has('the list names the Office on this PC', [WpfView]::AutoLabel($own), 'Office Home & Business 2024, the Office on this PC')
+        $own.Installed = [string[]]@()
+        $own.Removed = [string[]]@('HomeBusiness2024Retail')
+        [SelfTest]::Has('...or the one OfficeRescue removed', [WpfView]::AutoLabel($own), ', the Office this PC had')
 
         $o.Apps = [string[]]@()
         [SelfTest]::Eq('no apps chosen is a problem', $o.Problems().Length, 1)
@@ -10642,21 +11269,33 @@ class App {
         $ctx.Report = [Report]::new($ctx.Redactor)
         $needsWork = (@('SelfTest', 'ScanTemplate') -notcontains $ctx.Mode)
         $logPath = ''
+        $notes = [System.Collections.Generic.List[string]]::new()
         if ($needsWork) {
             $ctx.WorkDir = [App]::ResolveWorkDir($ctx, $workReq)
             try {
-                [void][FsUtil]::EnsureDir($ctx.WorkDir)
-                if ($ctx.IsAdmin) {
-                    if (-not [FsUtil]::SecureDir($ctx.WorkDir)) { [Ui]::Warn('Could not restrict the work folder to administrators.') }
+                if ($ctx.IsAdmin -and [EnvUtil]::OnWindows()) {
+                    # never trust a folder that another account could have prepared (see WorkFolder)
+                    $wf = [WorkFolder]::Prepare($ctx.WorkDir)
+                    $ctx.WorkDir = [string]$wf.Path
+                    $ctx.WorkProblem = [string]$wf.Problem
+                    foreach ($n in $wf.Notes) { $notes.Add([string]$n); [Ui]::Warn([string]$n) }
+                    if ($ctx.WorkProblem) { [Ui]::Warn($ctx.WorkProblem) }
                 }
-                $logs = [FsUtil]::EnsureDir([EnvUtil]::Join($ctx.WorkDir, 'logs'))
-                $logPath = [EnvUtil]::Join($logs, 'OfficeRescue-' + $ctx.Stamp + '.log')
+                else { [void][FsUtil]::EnsureDir($ctx.WorkDir) }
+                if (-not $ctx.WorkProblem) {
+                    $logs = [FsUtil]::EnsureDir([EnvUtil]::Join($ctx.WorkDir, 'logs'))
+                    $logPath = [EnvUtil]::Join($logs, 'OfficeRescue-' + $ctx.Stamp + '.log')
+                }
             }
-            catch { [Ui]::Warn('Work folder problem: ' + $_.Exception.Message) }
+            catch {
+                [Ui]::Warn('Work folder problem: ' + $_.Exception.Message)
+                if ($ctx.IsAdmin -and [EnvUtil]::OnWindows() -and -not $ctx.WorkProblem) { $ctx.WorkProblem = 'The work folder could not be prepared: ' + $_.Exception.Message }
+            }
             $ctx.OutDir = [App]::ResolveOutDir($ctx, $outReq)
         }
         $ctx.Log = [Logger]::new($logPath, $ctx.Redactor)
         $ctx.Log.Info('OfficeRescue ' + $ctx.Version + ', mode ' + $ctx.Mode + ', PowerShell ' + $ctx.PSVer + ', admin ' + [string]$ctx.IsAdmin)
+        foreach ($n in $notes) { $ctx.Log.Warn($n) }
     }
 
     static [void] NewReport([Ctx]$ctx) {
@@ -10768,12 +11407,15 @@ class App {
         return [int]$res.MaxRank
     }
 
-    static [string] ChooseProduct([int]$need) {
+    static [string] ChooseProduct([int]$need, [string]$suggested) {
         $all = [Catalog]::All()
         [Ui]::Head('Which Office do you want to install?')
         [Ui]::Info('Pick the product that matches the licence you will activate with (subscription or one-time purchase).')
         [Ui]::Info('This tool only installs. Excel 2019 and older have no XLOOKUP, dynamic arrays or LET.')
         if ($need -ge 0) { [Ui]::Info('The template needs ' + [FunctionTable]::LevelName($need) + ' or newer; products that qualify are marked with *.') }
+        $default = 1
+        for ($i = 0; $i -lt $all.Length; $i++) { if ($all[$i].Key -ieq $suggested) { $default = $i + 1 } }
+        if ($default -gt 1) { [Ui]::Info('This PC has (or had) ' + $all[$default - 1].Label + '. Press Enter to install it again, so the licence bought for it still works.') }
         for ($i = 0; $i -lt $all.Length; $i++) {
             $p = $all[$i]
             $mark = ' '
@@ -10783,7 +11425,7 @@ class App {
             elseif (-not $p.Verified) { $note = '  (id unverified)' }
             [Ui]::Line('  ' + $mark + '[' + ([string]($i + 1)).PadLeft(2) + '] ' + $p.Label + $note, 'White')
         }
-        $answer = [Ui]::Ask('Number, catalog key or ODT product id (Enter = 1)', '1')
+        $answer = [Ui]::Ask('Number, catalog key or ODT product id (Enter = ' + [string]$default + ')', [string]$default)
         if ($answer -match '^\d+$') {
             $n = [int]$answer
             if ($n -ge 1 -and $n -le $all.Length) { return [string]$all[$n - 1].Key }
@@ -10804,10 +11446,17 @@ class App {
         }
         $auto = ([string]::IsNullOrWhiteSpace($ctx.ProductKey) -or ($ctx.ProductKey -ieq 'Auto'))
         if ($auto) {
-            if ($ctx.Interactive -and (-not $ctx.Yes)) { $ctx.ProductKey = [App]::ChooseProduct($need) }
+            # "Choose for me" means the Office the person already owns, when OfficeRescue can tell which one it is
+            $owned = [OwnedOffice]::Read($ctx.WorkDir)
+            $pick = $owned.Choice()
+            if ($ctx.Interactive -and (-not $ctx.Yes)) { $ctx.ProductKey = [App]::ChooseProduct($need, $pick) }
             else {
-                $ctx.ProductKey = 'M365-Home'
-                [Ui]::Info('No product given: using the Microsoft 365 apps (M365-Home), which have every Excel function.')
+                $ctx.ProductKey = $pick
+                if ($owned.ChoiceSource()) {
+                    $label = [string]([Catalog]::Find($pick)).Label
+                    [Ui]::Info('No product given: installing ' + $label + ' again, the Office this PC has (or had), so the licence bought for it still works.')
+                }
+                else { [Ui]::Info('No product given: using the Microsoft 365 apps (M365-Home), which have every Excel function.') }
             }
         }
         if ($need -ge 0) {
@@ -11087,6 +11736,11 @@ class App {
         }
         [App]::PlanFor($ctx)
         $lock = $null
+        if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun) -and $ctx.WorkProblem) {
+            [Ui]::Fail($ctx.WorkProblem)
+            $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Only check this PC" and send the report.'
+            return [int][ExitCode]::Failed
+        }
         if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
             $lock = [App]::TakeEngineLock()
             if ($null -eq $lock) {

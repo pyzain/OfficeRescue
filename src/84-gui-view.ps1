@@ -23,6 +23,7 @@ class WpfView : GuiView {
     [bool] $RelaunchRequested = $false
     [string] $LastFault = ''
     [datetime] $LastFaultAt = [datetime]::MinValue
+    [OwnedOffice] $Owned = $null
 
     WpfView([Ctx]$ctx) {
         $this.Ctx = $ctx
@@ -112,7 +113,8 @@ class WpfView : GuiView {
     hidden [void] FillChoices() {
         # products, grouped
         $box = $this.N['ProductBox']
-        [void]$box.Items.Add($this.MakeItem('Choose for me: Microsoft 365 apps (recommended)', 'Auto', $true))
+        $this.Owned = [OwnedOffice]::Read($this.Ctx.WorkDir)
+        [void]$box.Items.Add($this.MakeItem([WpfView]::AutoLabel($this.Owned), 'Auto', $true))
         $group = ''
         foreach ($p in [Catalog]::All()) {
             if ($p.Group -ne $group) {
@@ -140,10 +142,10 @@ class WpfView : GuiView {
 
         # language: any id can be typed, these are the common ones
         $lb = $this.N['LangBox']
-        foreach ($l in @('MatchOS', 'en-us', 'en-gb', 'fr-fr', 'de-de', 'es-es', 'es-mx', 'it-it', 'pt-br', 'pt-pt', 'nl-nl', 'pl-pl', 'sv-se', 'tr-tr', 'ru-ru', 'ar-sa', 'he-il', 'hi-in', 'ur-pk', 'ja-jp', 'ko-kr', 'zh-cn', 'zh-tw')) {
+        foreach ($l in @([WpfView]::SameAsWindows(), 'en-us', 'en-gb', 'fr-fr', 'de-de', 'es-es', 'es-mx', 'it-it', 'pt-br', 'pt-pt', 'nl-nl', 'pl-pl', 'sv-se', 'tr-tr', 'ru-ru', 'ar-sa', 'he-il', 'hi-in', 'ur-pk', 'ja-jp', 'ko-kr', 'zh-cn', 'zh-tw')) {
             [void]$lb.Items.Add($l)
         }
-        $lb.Text = 'MatchOS'
+        $lb.Text = [WpfView]::SameAsWindows()
 
         # version (bitness)
         $ab = $this.N['ArchBox']
@@ -151,6 +153,25 @@ class WpfView : GuiView {
         [void]$ab.Items.Add($this.MakeItem('64-bit', 'x64', $true))
         [void]$ab.Items.Add($this.MakeItem('32-bit', 'x86', $true))
         $ab.SelectedIndex = 0
+    }
+
+    # The first entry of the product list says what "Choose for me" will install on this PC.
+    static [string] AutoLabel([OwnedOffice]$owned) {
+        if ($null -eq $owned) { return 'Choose for me: Microsoft 365 apps (recommended)' }
+        $src = $owned.ChoiceSource()
+        if (-not $src) { return 'Choose for me: Microsoft 365 apps (recommended)' }
+        $label = [string]([Catalog]::Find($owned.Choice())).Label
+        if ($src -eq 'installed') { return ('Choose for me: ' + $label + ', the Office on this PC') }
+        return ('Choose for me: ' + $label + ', the Office this PC had')
+    }
+
+    # What the language box shows for MatchOS, the Office Deployment Tool's word for "same as Windows".
+    static [string] SameAsWindows() { return 'Same as Windows' }
+
+    static [string] LanguageId([string]$shown) {
+        $t = ([string]$shown).Trim()
+        if ($t -ieq [WpfView]::SameAsWindows() -or $t -ieq 'Same as Windows (recommended)') { return 'MatchOS' }
+        return $t
     }
 
     hidden [object] MenuEntry([string]$header, [string]$key) {
@@ -288,7 +309,12 @@ class WpfView : GuiView {
         if ($this.N['AddVisio'].IsChecked -eq $true) { $add.Add('Visio') }
         if ($this.N['AddProject'].IsChecked -eq $true) { $add.Add('Project') }
         $o.AddOns = $add.ToArray()
-        $o.Language = ([string]$this.N['LangBox'].Text).Trim()
+        $o.Language = [WpfView]::LanguageId([string]$this.N['LangBox'].Text)
+        if ($null -ne $this.Owned) {
+            $o.AutoProduct = $this.Owned.Choice()
+            $o.AutoSource = $this.Owned.ChoiceSource()
+            $o.Installed = $this.Owned.Installed
+        }
         $o.Architecture = $this.TagOf('ArchBox', 'Auto')
         $o.TemplatePath = ([string]$this.N['TemplateBox'].Text).Trim().Trim([char]'"')
         $o.DryRun = ($this.N['OptPreview'].IsChecked -eq $true)
@@ -317,6 +343,7 @@ class WpfView : GuiView {
     hidden [void] ApplyProduct([string]$key) {
         $p = $null
         if ($key -ine 'Auto') { $p = [Catalog]::Find($key) }
+        elseif ($null -ne $this.Owned -and $this.Owned.ChoiceSource()) { $p = [Catalog]::Find($this.Owned.Choice()) }
         $this.Quiet = $true
         try {
             foreach ($k in $this.AppOrder) {
@@ -524,7 +551,7 @@ class WpfView : GuiView {
     hidden [void] OpenFolder([string]$file) {
         try {
             if ($file.Length -gt 0 -and [System.IO.File]::Exists($file)) {
-                Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $file + '"')
+                Start-Process -FilePath ([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'explorer.exe')) -ArgumentList ('/select,"' + $file + '"')
                 return
             }
             $dir = [string]$this.Ctl.Model.OutDir
@@ -533,7 +560,7 @@ class WpfView : GuiView {
                 $this.Notify('No reports folder yet', 'OfficeRescue has not written a report on this PC yet.')
                 return
             }
-            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $dir + '"')
+            Start-Process -FilePath ([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'explorer.exe')) -ArgumentList ('"' + $dir + '"')
         }
         catch { $this.Notify('The folder could not be opened', $_.Exception.Message) }
     }
@@ -590,6 +617,13 @@ class WpfView : GuiView {
         $this.Vis('HomePage', $true)
         $this.Win.Title = 'OfficeRescue'
         $this.LastProduct = '?'
+        # a run may have removed or installed Office, so look again at what "Choose for me" means now
+        try {
+            $this.Owned = [OwnedOffice]::Read($this.Ctx.WorkDir)
+            $first = $this.N['ProductBox'].Items[0]
+            if ($null -ne $first) { $first.Content = [WpfView]::AutoLabel($this.Owned) }
+        }
+        catch { }
         $this.UpdateTaskbar('None', 0.0)
         $this.SyncHome()
     }

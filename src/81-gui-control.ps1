@@ -15,6 +15,11 @@ class LaunchOptions {
     [bool] $Force = $false
     [string] $Demo = ''
     [bool] $DemoFast = $false
+    # what "Choose for me" means on this PC (see OwnedOffice), and what is there now
+    [string] $AutoProduct = 'M365-Home'
+    [string] $AutoSource = ''
+    [string[]] $Installed = @()
+    [string[]] $OpenApps = @()
 
     [string] Headline() {
         switch ($this.Action) {
@@ -37,9 +42,17 @@ class LaunchOptions {
 
     [bool] NeedsApps() { return (@('Auto', 'Install', 'Verify') -contains $this.Action) }
 
-    [string] ProductLabel() {
+    [string] ProductKey() {
         $key = $this.Product
-        if ([string]::IsNullOrWhiteSpace($key) -or $key -ieq 'Auto') { $key = 'M365-Home' }
+        if ([string]::IsNullOrWhiteSpace($key) -or $key -ieq 'Auto') {
+            $key = $this.AutoProduct
+            if ([string]::IsNullOrWhiteSpace($key)) { $key = 'M365-Home' }
+        }
+        return $key
+    }
+
+    [string] ProductLabel() {
+        $key = $this.ProductKey()
         $p = [Catalog]::Find($key)
         if ($null -eq $p) { return $this.Product }
         return $p.Label
@@ -61,10 +74,10 @@ class LaunchOptions {
         if ($this.IsDemo()) { return 'Plays a scripted demo. Nothing on this PC is changed.' }
         $what = ''
         switch ($this.Action) {
-            'Auto' { $what = 'Check this PC, remove the old Office if there is one, install ' + $this.ProductLabel() + ' (' + $this.AppsLabel() + '), then check the result.' }
+            'Auto' { $what = 'Check this PC, remove the old Office if there is one, install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', then check the result.' }
             'Diagnose' { $what = 'Collect a health report about Windows, hardware, security software and Office. Nothing is changed.' }
             'Clean' { $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.' }
-            'Install' { $what = 'Install ' + $this.ProductLabel() + ' (' + $this.AppsLabel() + ') without removing anything first.' }
+            'Install' { $what = 'Install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', without removing anything first.' }
             'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed and start.' }
             'ScanTemplate' { $what = 'Read the Excel file and report the Office version it needs.' }
         }
@@ -85,8 +98,8 @@ class LaunchOptions {
             if ($null -eq $prod -or -not $prod.Standalone) { $p.Add('Pick at least one app.') }
         }
         $lang = ([string]$this.Language -replace '\s', '')
-        if ($lang.Length -eq 0) { $p.Add('Type a language such as en-us, or choose "same as Windows".') }
-        elseif ($lang -notmatch '^(?i)(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,3})(,(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,3}))*$') {
+        if ($lang.Length -eq 0) { $p.Add('Type a language such as en-us, or choose "Same as Windows".') }
+        elseif ($lang -notmatch '^(?i)(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,2})(,(MatchOS|[a-z]{2,3}(-[a-z0-9]{2,8}){0,2}))*$') {
             $p.Add('"' + $this.Language + '" does not look like a language id. Examples: en-us, fr-fr, de-de, or several separated by commas.')
         }
         if (-not [string]::IsNullOrWhiteSpace($this.TemplatePath)) {
@@ -110,13 +123,42 @@ class LaunchOptions {
             $lines.Add('  ' + [string]$n + '. Download and install ' + $this.ProductLabel() + ': ' + $this.AppsLabel()); $n++
             $lines.Add('  ' + [string]$n + '. Check that the apps are really there'); $n++
         }
+        foreach ($n in $this.Warnings()) { $lines.Add(''); $lines.Add($n) }
         $lines.Add('')
         if ($this.Action -eq 'Clean') { $lines.Add('This usually takes 10 to 30 minutes.') }
-        else { $lines.Add('This usually takes 30 to 90 minutes, longer on a slow PC or connection.') }
+        else {
+            $lines.Add('This usually takes 30 to 90 minutes, longer on a slow PC or connection.')
+            $lines.Add('It downloads about 3 GB from Microsoft. If you pay for mobile data by the GB, use Wi-Fi.')
+        }
         $lines.Add('Save and close your Office files first. Keep the PC plugged in and do not close the lid.')
         $lines.Add('OfficeRescue never activates or licenses Office; you do that yourself afterwards.')
         if ($this.Force) { $lines.Add(''); $lines.Add('"Try anyway" is on: safety checks that would normally stop the run are skipped.') }
         return ($lines.ToArray() -join [Environment]::NewLine)
+    }
+
+    # Things the person should know before saying yes, from what is on this PC right now.
+    [string[]] Warnings() {
+        $w = [System.Collections.Generic.List[string]]::new()
+        if (-not $this.ChangesSystem()) { return $w.ToArray() }
+        $removes = (@('Auto', 'Clean') -contains $this.Action)
+        if ($removes -and $this.OpenApps.Length -gt 0) {
+            $w.Add('Open now: ' + ($this.OpenApps -join ', ') + '. OfficeRescue closes them, and anything not saved in them is lost. Save your work first.')
+        }
+        $have = [Catalog]::Owned($this.Installed)
+        if ($this.Action -eq 'Auto' -and $have -and ($have -ine $this.ProductKey())) {
+            $old = [string]([Catalog]::Find($have)).Label
+            $w.Add('This PC has ' + $old + ' now, and it is replaced by ' + $this.ProductLabel() + '. If ' + $old + ' was bought once (not a subscription), choose it under Product instead, or the new one may not activate.')
+        }
+        if ($removes) {
+            foreach ($a in @('Visio', 'Project')) {
+                $there = $false
+                foreach ($id in $this.Installed) { if ($id -match ('^(?i)' + $a)) { $there = $true } }
+                if (-not $there) { continue }
+                if ($this.Action -eq 'Clean') { $w.Add($a + ' is on this PC and is removed too.') }
+                elseif ($this.AddOns -notcontains $a) { $w.Add($a + ' is on this PC and is removed too. Tick ' + $a + ' under Extra products to install it again.') }
+            }
+        }
+        return $w.ToArray()
     }
 
     [string[]] ToArgs([string]$scriptPath, [string]$cancelFile, [string]$workDir, [string]$outDir, [int]$parentPid) {
@@ -270,7 +312,7 @@ class EngineRunner {
         if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             try {
                 $psi = New-Object System.Diagnostics.ProcessStartInfo
-                $psi.FileName = 'taskkill.exe'
+                $psi.FileName = [NativeProc]::Sys32('taskkill.exe')
                 $psi.Arguments = '/PID ' + [string]$this.Proc.Id + ' /T /F'
                 $psi.UseShellExecute = $false
                 $psi.CreateNoWindow = $true
@@ -360,6 +402,9 @@ class GuiController {
         if ($o.ChangesSystem() -and (-not $this.Ctx.IsAdmin)) {
             $this.View.Notify('Administrator rights needed', 'Removing or installing Office needs administrator rights. Close this window, start OfficeRescue again and answer Yes when Windows asks.')
             return $false
+        }
+        if ($o.ChangesSystem() -and [EnvUtil]::OnWindows()) {
+            try { $o.OpenApps = [ProcUtil]::Friendly([ProcUtil]::Running([ProcUtil]::AppNames())) } catch { }
         }
         $ask = $o.Confirmation()
         if ($ask.Length -gt 0) {

@@ -57,15 +57,61 @@ class TemplateScanner {
         return @{ Functions = $counts; Needs = $needs; MaxRank = $max }
     }
 
+    # Small parts of the package (tables, workbook, metadata), read up to 20 million characters.
     hidden static [string] ReadEntry([object]$entry) {
-        $text = ''
+        $sb = [System.Text.StringBuilder]::new()
         $sr = [System.IO.StreamReader]::new($entry.Open())
-        try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
-        return $text
+        try {
+            $buf = New-Object char[] 65536
+            while ($sb.Length -lt 20000000) {
+                $n = $sr.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                [void]$sb.Append($buf, 0, $n)
+            }
+        }
+        finally { $sr.Dispose() }
+        return $sb.ToString()
+    }
+
+    # A worksheet is read piece by piece, so a very large sheet (or a damaged file that unpacks to gigabytes)
+    # never has to fit in memory. Each piece repeats the last 64K characters of the one before; a match is
+    # taken from the piece where it starts before that repeated tail, so nothing is counted twice and no
+    # formula (Excel allows 8,192 characters) is cut in half. Returns $false when the sheet was too large to
+    # read to the end (more than 500 million characters, or more than a million formulas).
+    hidden static [bool] ScanSheet([object]$entry, [System.Collections.Generic.List[string]]$formulas, [hashtable]$res) {
+        $overlap = 65536
+        $limit = [long]500000000
+        $read = [long]0
+        $carry = ''
+        $complete = $true
+        $sr = [System.IO.StreamReader]::new($entry.Open())
+        try {
+            $buf = New-Object char[] 4194304
+            while ($true) {
+                $n = $sr.Read($buf, 0, $buf.Length)
+                $last = ($n -le 0)
+                if (-not $last) {
+                    $read += $n
+                    if ($read -gt $limit) { $complete = $false; $last = $true }
+                }
+                $text = $carry
+                if ($n -gt 0) { $text = $carry + [string]::new($buf, 0, $n) }
+                $cut = $text.Length
+                if (-not $last) { $cut = [Math]::Max(0, $text.Length - $overlap) }
+                foreach ($m in [regex]::Matches($text, '<f(?:\s[^>]*)?>([^<]+)</f>')) { if ($m.Index -lt $cut) { $formulas.Add($m.Groups[1].Value) } }
+                foreach ($m in [regex]::Matches($text, '<formula[12]?>([^<]+)</formula[12]?>')) { if ($m.Index -lt $cut) { $formulas.Add($m.Groups[1].Value) } }
+                foreach ($m in [regex]::Matches($text, '<c\s[^>]*\bcm="1"')) { if ($m.Index -lt $cut) { $res.DynamicCells++ } }
+                if ($formulas.Count -gt 1000000) { $complete = $false; break }
+                if ($last) { break }
+                $carry = $text.Substring($cut)
+            }
+        }
+        finally { $sr.Dispose() }
+        return $complete
     }
 
     static [hashtable] Scan([string]$path) {
-        $res = @{ Ok = $false; Error = ''; Sheets = 0; Formulas = 0; DynamicCells = 0; Metadata = $false; Macros = $false; Functions = @{}; Needs = @{}; MaxRank = 0 }
+        $res = @{ Ok = $false; Error = ''; Sheets = 0; Formulas = 0; DynamicCells = 0; Metadata = $false; Macros = $false; Partial = $false; Functions = @{}; Needs = @{}; MaxRank = 0 }
         if (-not [System.IO.File]::Exists($path)) { $res.Error = 'File not found.'; return $res }
         $zip = $null
         try {
@@ -73,13 +119,9 @@ class TemplateScanner {
             $formulas = [System.Collections.Generic.List[string]]::new()
             foreach ($e in $zip.Entries) {
                 $name = [string]$e.FullName
-                if ($e.Length -gt 400000000) { continue }
                 if ($name -match '^xl/worksheets/[^/]+\.xml$') {
                     $res.Sheets++
-                    $xml = [TemplateScanner]::ReadEntry($e)
-                    foreach ($m in [regex]::Matches($xml, '<f(?:\s[^>]*)?>([^<]+)</f>')) { $formulas.Add($m.Groups[1].Value) }
-                    foreach ($m in [regex]::Matches($xml, '<formula[12]?>([^<]+)</formula[12]?>')) { $formulas.Add($m.Groups[1].Value) }
-                    $res.DynamicCells += [regex]::Matches($xml, '<c\s[^>]*\bcm="1"').Count
+                    if (-not [TemplateScanner]::ScanSheet($e, $formulas, $res)) { $res.Partial = $true }
                 }
                 elseif ($name -match '^xl/tables/[^/]+\.xml$') {
                     $xml = [TemplateScanner]::ReadEntry($e)
@@ -120,6 +162,7 @@ class TemplateScanner {
         if (-not $res.Ok) { $l.Add('Could not read the workbook: ' + [string]$res.Error); return $l.ToArray() }
         $l.Add('File: ' + $fileName)
         $l.Add('Worksheets: ' + [string]$res.Sheets + '   Formulas found: ' + [string]$res.Formulas + '   Dynamic-array cells: ' + [string]$res.DynamicCells)
+        if ($res.Partial) { $l.Add('A worksheet was too large to read to the end, so formulas near its end may be missing from this result.') }
         if ($res.Macros) { $l.Add('Contains VBA macros (.xlsm): macros must be allowed; this scan cannot judge their needs.') }
         $needs = $res.Needs
         if ($needs.Count -gt 0) {

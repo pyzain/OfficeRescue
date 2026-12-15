@@ -21,7 +21,7 @@ OfficeRescue fixes Microsoft Office installs that will not finish. It checks the
 </p>
 <p align="center"><sub>The start page, a run in progress, a finished run, and a failed run with its cause named. The runs are the built-in demo, so nothing was changed on the PC.</sub></p>
 
-> **Status, v2.0.1.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The installer was installed on a real PC; the one fault that showed up there is fixed in 2.0.1. The window passes its automated checks on Windows 11, and the demo runs play through it. A full removal and install through the window has not yet been done on a test PC. See [Tested so far](#tested-so-far).
+> **Status, v2.0.2.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The installer was installed on a real PC, updated in place from 2.0.0 to 2.0.1, and opens OfficeRescue from its last page. The window passes its automated checks on Windows 11, and the demo runs play through it. A full removal and install through the window has not yet been done on a test PC. See [Tested so far](#tested-so-far).
 
 ## Install in 3 steps
 
@@ -89,8 +89,8 @@ Windows asks for permission once (the administrator prompt) and opens the Office
 ## Using the window
 
 1. Choose what to do. For a broken install, leave **Fix Office for me** selected.
-2. Choose the product and the apps. Microsoft 365 with Word, Excel and PowerPoint is preselected.
-3. Press the big button at the bottom right of the window. It is named after your choice, for example **Fix Office**. The window explains what will happen and asks once before it changes anything.
+2. Choose the product and the apps. **Choose for me** installs the Office this PC already has (or had, before OfficeRescue removed it), so a licence you bought once keeps working; on a PC without Office it means Microsoft 365. Word, Excel and PowerPoint are preselected.
+3. Press the big button at the bottom right of the window. It is named after your choice, for example **Fix Office**. The window explains what will happen and asks once before it changes anything. That question also names the Office programs that are open (they are closed, so save your work first), says when Visio or Project would be removed too, and warns when you are about to replace an Office you bought once with a subscription.
 4. Watch the run page. The banner at the top tells you in one word whether work is going on, and the steps on the left show where it is.
 5. At the end the window says what happened and what to do next. If the install fails, the cause is shown in red with the fix.
 
@@ -114,7 +114,7 @@ The **Tools** button creates a desktop shortcut, checks which Office version an 
 # read-only health check, writes a redacted report
 .\OfficeRescue.ps1 -Mode Diagnose
 
-# check, remove, install, verify
+# check, remove, install, verify (without -Product: the Office this PC has, otherwise Microsoft 365)
 .\OfficeRescue.ps1 -Mode Auto -Product M365-Home -Apps Word,Excel,PowerPoint,Outlook
 
 # which Office does this Excel file need?
@@ -157,6 +157,7 @@ tests/Test-InstallerScript.ps1 checks the installer script by reading it (runs a
 tools/                    icon and installer-picture generators, lint, markup checker, check-list generator (need Python)
 assets/                   icon (SVG, PNG, ICO), installer pictures and social preview
 docs/                     how it works, list of checks, screenshots
+SECURITY.md               how OfficeRescue protects the PC, and how to report a security problem
 ```
 
 ## Build and test
@@ -185,9 +186,9 @@ Two GitHub Actions workflows in `.github/workflows` do the same without a person
 ## Tested so far
 
 - **Engine, on a real PC:** a Windows 10 laptop whose Office install failed with `30015-2016 (32)`. The cause was a third-party security program that kept the installer's files locked. After it was removed with its own uninstaller, the tool completed the install of the Microsoft 365 apps. The live-signal logic was built from what that run showed.
-- **Automated, on Linux with PowerShell 7:** the self-test (logic, report ranking, command-line quoting, the model behind the window, launch options, the whole engine-to-window pipeline with real child processes playing the demo runs, the stop button, a crashing engine, an Excel check through the engine process). The program parses cleanly with the real PowerShell parser, and the window markup is checked with `tools/xaml_check.py`.
+- **Automated, on Linux with PowerShell 7:** the self-test (logic, report ranking, command-line quoting, the work-folder rules, the choice of product and of 32 or 64-bit, the model behind the window, launch options, the whole engine-to-window pipeline with real child processes playing the demo runs, the stop button, a crashing engine, an Excel check through the engine process). The work-folder tests on real folders (permissions, a folder other accounts can change, a link inside it) run on Windows as administrator, in the `test` workflow and when you run the self-test yourself. The program parses cleanly with the real PowerShell parser, and the window markup is checked with `tools/xaml_check.py`.
 - **The window, on Windows 11 (build 26100) with Windows PowerShell 5.1, as administrator:** the self-test passed with 390 checks (before the installer was added) and the window check with 57. The window opens, the four demo runs and the stop button play through it, and the pictures above come from that run.
-- **The installer, on a real PC:** version 2.0.0 installed and opened from the Start menu with the permission prompt, as intended. Its "Open OfficeRescue now" box on the last page failed with *CreateProcess failed; code 740* (Setup started the program without administrator rights). Version 2.0.1 fixes that and adds the update path described above. That the fix works on a real PC is still to be confirmed there.
+- **The installer, on a real PC:** version 2.0.0 installed and opened from the Start menu with the permission prompt, as intended. Its "Open OfficeRescue now" box on the last page failed with *CreateProcess failed; code 740* (Setup started the program without administrator rights). Version 2.0.1 fixed that: run over the installed 2.0.0 without uninstalling it, it updated the copy in place and opened OfficeRescue from its last page.
 - **The installer, in development:** the installer pages, install, update (from the published 2.0.0 over to 2.0.1, with a damaged copy, a lost list entry, a custom folder and a read-only script), repair, uninstall and the "close OfficeRescue first" check were run under Wine on Linux, and the launcher's loading screen, failure messages and one-copy rule were run under Mono. The Windows build and the same steps on a real Windows machine are what the **installer** workflow does; its badge above shows whether the latest run passed. Not yet verified: how SmartScreen and antivirus programs treat a brand-new unsigned file, and Windows 10.
 - **Not yet verified:** a real removal and install through the window on a test PC (the engine itself was field-tested once, see above), the window on Windows 10, the desktop shortcut, "Restart as administrator", the taskbar progress, and Arm PCs. If something fails, please open an issue and attach the text from `-Mode GuiCheck` (`gui-check.txt`).
 
@@ -199,6 +200,10 @@ Two GitHub Actions workflows in `.github/workflows` do the same without a person
 - Company-managed PCs may restrict installers or update sources through policy. The checks report this but cannot override it.
 - Your documents and your own templates are not touched, but OfficeRescue does not back them up either. Keep them in OneDrive or on another drive before removing Office. Add-ins from other vendors may have to be installed again.
 - Publisher is being retired by Microsoft (October 2026); newer Office builds may no longer include it.
+
+## Security
+
+OfficeRescue runs as administrator, so it is careful about what it runs and where: only Microsoft-signed programs, started from a work folder that no other account can change, and nothing deleted outside a fixed list of Office folders. [SECURITY.md](SECURITY.md) explains the rules and how to report a problem privately.
 
 ## License
 

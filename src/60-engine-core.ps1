@@ -275,6 +275,20 @@ class ProcUtil {
         return [string[]]@('WINWORD', 'EXCEL', 'POWERPNT', 'OUTLOOK', 'ONENOTE', 'ONENOTEM', 'MSACCESS', 'MSPUB', 'VISIO', 'WINPROJ', 'lync', 'UcMapi', 'GROOVE')
     }
 
+    # The names people know (Word, not WINWORD), each once, in the order given.
+    static [string[]] Friendly([string[]]$processNames) {
+        $map = @{ WINWORD = 'Word'; EXCEL = 'Excel'; POWERPNT = 'PowerPoint'; OUTLOOK = 'Outlook'; ONENOTE = 'OneNote'; ONENOTEM = 'OneNote'; MSACCESS = 'Access'; MSPUB = 'Publisher'; VISIO = 'Visio'; WINPROJ = 'Project'; LYNC = 'Skype for Business'; UCMAPI = 'Skype for Business'; GROOVE = 'OneDrive for Business' }
+        $l = [System.Collections.Generic.List[string]]::new()
+        if ($null -eq $processNames) { return $l.ToArray() }
+        foreach ($n in $processNames) {
+            $k = ([string]$n).ToUpperInvariant()
+            $name = [string]$n
+            if ($map.ContainsKey($k)) { $name = [string]$map[$k] }
+            if (-not $l.Contains($name)) { $l.Add($name) }
+        }
+        return $l.ToArray()
+    }
+
     static [string[]] ServiceNames() {
         return [string[]]@('OfficeClickToRun', 'OfficeC2RClient', 'IntegratedOffice', 'AppVShNotify')
     }

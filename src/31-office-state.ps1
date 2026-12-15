@@ -261,4 +261,76 @@ class OfficeState {
     }
 }
 
+# Which Office this PC has, or had before OfficeRescue removed it (a restart can come in between), so that
+# "Choose for me" installs the product the person already owns instead of a subscription they may not have.
+class OwnedOffice {
+    [string[]] $Installed = @()
+    [string[]] $Removed = @()
+
+    static [string] FileName() { return 'removed-office.txt' }
+
+    # Product ids from a comma or line separated list; anything that is not a plain id is dropped.
+    static [string[]] Parse([string]$text) {
+        $l = [System.Collections.Generic.List[string]]::new()
+        if ([string]::IsNullOrEmpty($text)) { return $l.ToArray() }
+        foreach ($t in ($text -split '[,\r\n]+')) {
+            $s = $t.Trim()
+            if ($s -match '^[A-Za-z0-9]{2,64}$' -and -not $l.Contains($s)) { $l.Add($s) }
+        }
+        return $l.ToArray()
+    }
+
+    static [OwnedOffice] Read([string]$workDir) {
+        $o = [OwnedOffice]::new()
+        try { $o.Installed = [OwnedOffice]::Parse([RegUtil]::GetString('HKLM', '64', 'SOFTWARE\Microsoft\Office\ClickToRun\Configuration', 'ProductReleaseIds')) } catch { }
+        try {
+            if (-not [string]::IsNullOrEmpty($workDir)) {
+                $f = [System.IO.Path]::Combine($workDir, [OwnedOffice]::FileName())
+                if ([System.IO.File]::Exists($f)) { $o.Removed = [OwnedOffice]::Parse([System.IO.File]::ReadAllText($f)) }
+            }
+        }
+        catch { }
+        return $o
+    }
+
+    # Written just before Office is removed, in the work folder that only administrators can change.
+    static [void] Remember([string]$workDir, [string[]]$ids) {
+        if ([string]::IsNullOrEmpty($workDir) -or $null -eq $ids -or $ids.Length -eq 0) { return }
+        try {
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.Add('# Office products that OfficeRescue removed on ' + [Fmt]::Iso([datetime]::Now))
+            foreach ($id in [OwnedOffice]::Parse(($ids -join ','))) { $lines.Add($id) }
+            $text = ($lines.ToArray() -join [Environment]::NewLine) + [Environment]::NewLine
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($workDir, [OwnedOffice]::FileName()), $text, [System.Text.UTF8Encoding]::new($false))
+        }
+        catch { }
+    }
+
+    # Catalog key to install when the person lets OfficeRescue choose.
+    [string] Choice() {
+        $k = [Catalog]::Owned($this.Installed)
+        if ($k) { return $k }
+        $k = [Catalog]::Owned($this.Removed)
+        if ($k) { return $k }
+        return 'M365-Home'
+    }
+
+    # 'installed', 'removed', or '' when nothing is known and the default product is used.
+    [string] ChoiceSource() {
+        if ([Catalog]::Owned($this.Installed)) { return 'installed' }
+        if ([Catalog]::Owned($this.Removed)) { return 'removed' }
+        return ''
+    }
+
+    # Visio and Project among the installed products (they are removed with the rest of Office).
+    [string[]] InstalledAddOns() {
+        $l = [System.Collections.Generic.List[string]]::new()
+        foreach ($id in $this.Installed) {
+            if ($id -match '^(?i)Visio' -and -not $l.Contains('Visio')) { $l.Add('Visio') }
+            if ($id -match '^(?i)Project' -and -not $l.Contains('Project')) { $l.Add('Project') }
+        }
+        return $l.ToArray()
+    }
+}
+
 # What to install and how: builds the ODT configuration documents.
