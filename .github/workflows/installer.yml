@@ -51,9 +51,27 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-Installer.ps1 -NonInteractive
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Try the installer (install, start, update, uninstall)
+      - name: Download the previous release (to try updating from it)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Test-Installer.ps1 -SoftLaunch
+          New-Item -ItemType Directory -Force -Path dist/previous | Out-Null
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern OfficeRescue-Setup.exe --dir dist/previous
+          if (Test-Path dist/previous/OfficeRescue-Setup.exe) {
+            Write-Host "Downloaded the latest release for the update test."
+          }
+          else {
+            Write-Host "::warning::No earlier release was found, so updating from one is not tried."
+          }
+          exit 0
+
+      - name: Try the installer (update from the previous release, install, start, uninstall)
+        run: |
+          $testArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\installer\Test-Installer.ps1', '-SoftLaunch')
+          if (Test-Path dist/previous/OfficeRescue-Setup.exe) {
+            $testArgs += @('-PreviousSetupPath', (Resolve-Path dist/previous/OfficeRescue-Setup.exe).Path)
+          }
+          powershell.exe @testArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Keep the installer, its logs and the pictures taken while testing

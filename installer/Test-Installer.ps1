@@ -1,11 +1,16 @@
 <#
 .SYNOPSIS
-    Tries OfficeRescue-Setup.exe on this PC: install, start, install over it, uninstall.
+    Tries OfficeRescue-Setup.exe on this PC: update from the previous release, install, start, install over it,
+    uninstall.
 
 .DESCRIPTION
     Run it in a PowerShell window that was opened as administrator, after installer\Build-Installer.ps1.
-    The test installs OfficeRescue, starts it, checks that a second copy and a second installer behave, installs
-    over it, and removes it again. It never touches Microsoft Office. The same script runs in the build on GitHub.
+    First, when a previous installer is given, it does what a person who updates goes through: it installs the
+    previous release, damages that copy (a missing program, a changed read-only script, a missing shortcut, a
+    lost entry in Settings > Apps), runs the new setup over it without uninstalling anything, and checks that the
+    copy is whole again and that nothing was installed twice. Then it installs OfficeRescue on a clean PC, starts
+    it, checks that a second copy and a second installer behave, installs over it, and removes it again. It never
+    touches Microsoft Office. The same script runs in the build on GitHub.
 
     It refuses to run when OfficeRescue is already installed on this PC, because it would remove that copy.
 
@@ -14,6 +19,10 @@
 
 .PARAMETER StageDir
     The folder Build-Installer.ps1 filled. Defaults to dist\stage.
+
+.PARAMETER PreviousSetupPath
+    The installer of the previous release. Without it, the update part is skipped with a warning. The installer
+    workflow downloads the latest release for this.
 
 .PARAMETER SoftLaunch
     Report a window that does not show up as a warning instead of a failure. For automated machines where
@@ -26,6 +35,7 @@
 param(
     [string]$SetupPath = '',
     [string]$StageDir = '',
+    [string]$PreviousSetupPath = '',
     [switch]$SoftLaunch,
     [switch]$Force
 )
@@ -76,10 +86,11 @@ function Invoke-Program([string]$Path, [string[]]$ProgramArgs, [int]$TimeoutSeco
 
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
 
-function Install-Silently([string]$LogName, [int]$TimeoutSeconds) {
+function Install-Silently([string]$LogName, [int]$TimeoutSeconds, [string]$Path = '') {
+    if ([string]::IsNullOrEmpty($Path)) { $Path = $SetupPath }
     if (-not (Test-Path -LiteralPath $logDir)) { [void](New-Item -ItemType Directory -Path $logDir) }
     $log = Join-Path $logDir $LogName
-    return (Invoke-Program $SetupPath ($silent + @('/LOG="' + $log + '"')) $TimeoutSeconds)
+    return (Invoke-Program $Path ($silent + @('/LOG="' + $log + '"')) $TimeoutSeconds)
 }
 
 function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
@@ -126,6 +137,106 @@ function Stop-Tree([int]$ProcessId) {
     try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop } catch { }
 }
 
+# How many entries called OfficeRescue Settings > Apps lists. A second copy would show up as a second entry.
+function Get-ListedCopies {
+    $count = 0
+    foreach ($hive in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+        if (-not (Test-Path -LiteralPath $hive)) { continue }
+        foreach ($key in @(Get-ChildItem -LiteralPath $hive -ErrorAction SilentlyContinue)) {
+            try { if ($key.GetValue('DisplayName') -eq 'OfficeRescue') { $count++ } } catch { }
+        }
+    }
+    return $count
+}
+
+function Remove-Installation {
+    $uninstaller = Join-Path $installDir 'unins000.exe'
+    if (Test-Path -LiteralPath $uninstaller) {
+        [void](Invoke-Program $uninstaller $silent 300)
+        [void](Wait-Until { -not (Test-Path -LiteralPath $installDir) } 90)
+    }
+}
+
+# The installed copy is whole: the files are the ones that were built, the shortcuts are there, nothing is
+# read-only, and Settings > Apps lists OfficeRescue once, with the new version.
+function Test-WholeCopy([string]$When, [string]$StagedExe, [string]$StagedScript) {
+    $exe = Join-Path $installDir 'OfficeRescue.exe'
+    $ps1 = Join-Path $installDir 'OfficeRescue.ps1'
+    $exeOk = (Test-Path -LiteralPath $exe) -and ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash)
+    Check ($When + ': OfficeRescue.exe is there and is the one that was built') $exeOk ('looked at ' + $exe)
+    $ps1Ok = (Test-Path -LiteralPath $ps1) -and ((Get-FileHash -LiteralPath $ps1 -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $StagedScript -Algorithm SHA256).Hash)
+    Check ($When + ': OfficeRescue.ps1 is there and is the one that was built') $ps1Ok ('looked at ' + $ps1)
+    Check ($When + ': the script is not left read-only') ((Test-Path -LiteralPath $ps1) -and (-not (Get-Item -LiteralPath $ps1).IsReadOnly)) ''
+    Check ($When + ': the Start menu shortcut is there') (Test-Path -LiteralPath $startMenuLink) $startMenuLink
+    Check ($When + ': the desktop shortcut is there') (Test-Path -LiteralPath $desktopLink) $desktopLink
+    $listed = Get-ListedCopies
+    Check ($When + ': Settings > Apps lists OfficeRescue once') ($listed -eq 1) ('it is listed ' + $listed + ' times')
+    $entry = $null
+    try { $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction Stop } catch { }
+    $version = (Get-Item -LiteralPath $StagedExe).VersionInfo.ProductVersion
+    Check ($When + ': the listed version is the new one') (($null -ne $entry) -and ($entry.DisplayVersion -eq $version)) ('expected ' + $version)
+    $uninstallers = @(Get-ChildItem -LiteralPath $installDir -Filter 'unins*.exe' -ErrorAction SilentlyContinue)
+    Check ($When + ': there is a single uninstaller') ($uninstallers.Count -eq 1) ('found ' + $uninstallers.Count)
+    if (${env:ProgramFiles(x86)}) {
+        $other = Join-Path ${env:ProgramFiles(x86)} 'OfficeRescue'
+        Check ($When + ': no second copy was put in another folder') (-not (Test-Path -LiteralPath $other)) ($other + ' exists')
+    }
+}
+
+# What a person who updates goes through: the previous release is on the PC, something is wrong with that copy,
+# and the new setup is run over it. Nothing is uninstalled first.
+function Test-Update([string]$PreviousSetup, [string]$StagedExe, [string]$StagedScript) {
+    try {
+        $code = Install-Silently 'OfficeRescue-test-previous-install.log' 300 $PreviousSetup
+        $before = $null
+        try { $before = (Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction Stop).DisplayVersion } catch { }
+        if (($code -ne 0) -or ($null -eq $before)) {
+            Add-Result 'update from the previous release' 'WARN' ('the previous release did not install here (exit code ' + $code + '), so updating from it was not tested')
+            return
+        }
+        Add-Result 'the previous release installs' 'PASS' ('version ' + $before)
+        $exe = Join-Path $installDir 'OfficeRescue.exe'
+        $ps1 = Join-Path $installDir 'OfficeRescue.ps1'
+
+        # A damaged copy: no program, a changed script that is read-only, no shortcuts.
+        Remove-Item -LiteralPath $exe -Force
+        [System.IO.File]::WriteAllText($ps1, 'damaged on purpose by the installer test')
+        Set-ItemProperty -LiteralPath $ps1 -Name IsReadOnly -Value $true
+        Remove-Item -LiteralPath $startMenuLink -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $desktopLink -Force -ErrorAction SilentlyContinue
+        $code = Install-Silently 'OfficeRescue-test-update.log' 300
+        Check 'the new setup finishes over the damaged copy (exit code 0)' ($code -eq 0) ('exit code ' + $code)
+        Test-WholeCopy 'after the update' $StagedExe $StagedScript
+        $log = Join-Path $logDir 'OfficeRescue-test-update.log'
+        $noticed = (Test-Path -LiteralPath $log) -and [bool](Select-String -LiteralPath $log -SimpleMatch ('Found OfficeRescue ' + $before) -Quiet)
+        Check 'Setup noticed the installed copy and treated this as an update' $noticed ('the setup log has no line "Found OfficeRescue ' + $before + '"')
+
+        # Windows loses its list entry for the program: the setup puts it back, still as one copy.
+        Remove-Item -LiteralPath $uninstallKey -Recurse -Force
+        Remove-Item -LiteralPath $exe -Force
+        $code = Install-Silently 'OfficeRescue-test-update-2.log' 300
+        Check 'the new setup finishes when Windows has lost its entry (exit code 0)' ($code -eq 0) ('exit code ' + $code)
+        Test-WholeCopy 'after the entry was lost' $StagedExe $StagedScript
+
+        # The uninstaller removes what both installs put there.
+        $uninstaller = Join-Path $installDir 'unins000.exe'
+        if (Test-Path -LiteralPath $uninstaller) {
+            $code = Invoke-Program $uninstaller $silent 300
+            Check 'the uninstaller finishes after an update (exit code 0)' ($code -eq 0) ('exit code ' + $code)
+            $gone = Wait-Until { -not (Test-Path -LiteralPath $installDir) } 90
+            Check 'the uninstaller removes the whole program folder' $gone ($installDir + ' is still there')
+            Check 'the shortcuts are removed' (-not ((Test-Path -LiteralPath $startMenuLink) -or (Test-Path -LiteralPath $desktopLink))) ''
+            Check 'nothing is left in Settings > Apps' ((Get-ListedCopies) -eq 0) ''
+        }
+    }
+    catch {
+        Add-Result 'update from the previous release' 'WARN' ('stopped by a problem in the test itself: ' + $_.Exception.Message)
+    }
+    finally {
+        Remove-Installation
+    }
+}
+
 if (-not (Test-Admin)) { throw 'Please run this in a PowerShell window that was opened as administrator (right-click PowerShell, Run as administrator).' }
 if (-not (Test-Path -LiteralPath $SetupPath)) { throw ('The installer was not found: ' + $SetupPath + '. Run installer\Build-Installer.ps1 first.') }
 if ((Test-Path -LiteralPath $uninstallKey) -and -not $Force) {
@@ -145,6 +256,22 @@ try {
     if (Test-Path -LiteralPath $stagedExe) {
         $code = Invoke-Program $stagedExe @('--check') 60
         Check 'the launcher finds its script, PowerShell and loading picture (OfficeRescue.exe --check)' ($code -eq 0) ('exit code ' + $code + ' (4 = script, 5 = PowerShell, 6 = picture)')
+    }
+
+    Write-Host ''
+    Write-Host '== Update from the previous release (nothing is uninstalled first)' -ForegroundColor Cyan
+    if ([string]::IsNullOrEmpty($PreviousSetupPath)) {
+        Add-Result 'update from the previous release' 'WARN' 'skipped: no previous installer was given (-PreviousSetupPath)'
+    }
+    elseif (-not (Test-Path -LiteralPath $PreviousSetupPath)) {
+        Add-Result 'update from the previous release' 'WARN' ('skipped: the file was not found: ' + $PreviousSetupPath)
+    }
+    elseif (-not ((Test-Path -LiteralPath $stagedExe) -and (Test-Path -LiteralPath $stagedScript))) {
+        Add-Result 'update from the previous release' 'WARN' 'skipped: the built files are missing'
+    }
+    else {
+        Remove-Installation   # only does anything with -Force, when a copy was already installed
+        Test-Update $PreviousSetupPath $stagedExe $stagedScript
     }
 
     Write-Host ''

@@ -26,6 +26,10 @@ jobs:
       - name: Window markup
         run: python3 tools/xaml_check.py
 
+      - name: Installer script check
+        shell: pwsh
+        run: ./tests/Test-InstallerScript.ps1
+
   windows:
     name: Self-test and window check (Windows PowerShell 5.1)
     runs-on: windows-latest

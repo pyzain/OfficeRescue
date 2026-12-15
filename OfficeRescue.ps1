@@ -198,7 +198,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$script:ToolVersion = '2.0.0'
+$script:ToolVersion = '2.0.1'
 $script:OnWindows = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
 # Windows can lock PowerShell into a restricted mode (AppLocker / Device Guard). Classes, windows and the
 # installer helpers do not work there, so say so plainly instead of failing with a confusing error.

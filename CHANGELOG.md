@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.1
+
+Fixed
+- The last page of the installer offers "Open OfficeRescue now", but ticking it ended in an error: *CreateProcess failed; code 740. The requested operation requires elevation.* Setup was starting OfficeRescue without the administrator rights it asks for. It now starts it with the rights Setup has, so it opens at once and Windows does not ask a second time. Opening it later from the Start menu or desktop was never affected.
+
+Added
+- Updating without uninstalling. Running a newer `OfficeRescue-Setup.exe` over an installed copy updates it in the same folder, keeps the choices made last time and leaves one entry in Settings > Apps. The pages say "Update OfficeRescue" and show the old and the new version.
+- Repair. Running the same version again puts back a program file that is missing, changed or read-only, a deleted shortcut and a lost entry in Settings > Apps. A file that something still holds is replaced at the next restart instead of stopping Setup.
+- An older setup run over a newer copy asks first (Yes or No) instead of replacing it silently.
+- An "Extra options" page with a box for the desktop icon (ticked by default). Windows does not let an installer pin a program to the taskbar, so the page says how to do it in two clicks. Unticking the box on an update removes the icon an earlier version made.
+- `tests/Test-InstallerScript.ps1`, a check that reads the installer script and fails when a known mistake comes back: a "run now" entry that starts OfficeRescue without administrator rights (this error), a changed `AppId` or a switched-off update setting, a program file that would not be replaced, and installer lock names that do not match the ones the program uses. It runs in the `test` workflow.
+- The installer test (`installer/Test-Installer.ps1`, option `-PreviousSetupPath`) now installs the previous release, damages that copy, installs the new setup over it and checks the result. The `installer` workflow downloads the latest release for this.
+
 ## 2.0.0
 
 Added

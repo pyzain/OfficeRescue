@@ -21,7 +21,7 @@ OfficeRescue fixes Microsoft Office installs that will not finish. It checks the
 </p>
 <p align="center"><sub>The start page, a run in progress, a finished run, and a failed run with its cause named. The runs are the built-in demo, so nothing was changed on the PC.</sub></p>
 
-> **Status, v2.0.0.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The window passes its automated checks on Windows 11, and the demo runs play through it. A full removal and install through the window has not yet been done on a test PC. See [Tested so far](#tested-so-far).
+> **Status, v2.0.1.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The installer was installed on a real PC; the one fault that showed up there is fixed in 2.0.1. The window passes its automated checks on Windows 11, and the demo runs play through it. A full removal and install through the window has not yet been done on a test PC. See [Tested so far](#tested-so-far).
 
 ## Install in 3 steps
 
@@ -29,7 +29,11 @@ OfficeRescue fixes Microsoft Office installs that will not finish. It checks the
 2. **Open it.** If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway** (see [why](#why-does-windows-warn-about-the-installer)).
 3. **Follow the pages.** They are short and explain each step. At the end OfficeRescue opens. If Windows asks *"Do you want to allow this app to make changes?"*, click **Yes**, then press the big button at the bottom right of the window. It says **Fix Office**.
 
-The installer puts OfficeRescue in the Start menu and on the desktop, so you can open it again later. To remove it, open **Settings > Apps**, find **OfficeRescue** in the list and click **Uninstall**. The installer never changes Office; that only happens when you press **Fix Office** and confirm.
+The installer puts OfficeRescue in the Start menu, and on the desktop unless you untick the box on the **Extra options** page. Windows does not let an installer pin a program to the taskbar, so that page says how to do it yourself: open OfficeRescue, right-click its taskbar icon and choose **Pin to taskbar**. To remove it, open **Settings > Apps**, find **OfficeRescue** in the list and click **Uninstall**. The installer never changes Office; that only happens when you press **Fix Office** and confirm.
+
+### Updating
+
+Download the newer `OfficeRescue-Setup.exe` and open it. You do not uninstall anything first. Setup finds the copy that is already there, updates it in the same folder, keeps your choice about the desktop icon and leaves one entry in **Settings > Apps**. Its pages say *Update OfficeRescue* and show the old and the new version. Running the same version again repairs a copy that lost files, shortcuts or its entry in the list. An older setup asks before it replaces a newer copy. Close OfficeRescue first; Setup asks you to if it is open.
 
 ### Why does Windows warn about the installer?
 
@@ -140,7 +144,7 @@ installer/                the installer people download
   OfficeRescue.iss          Inno Setup script (wizard pages, install, uninstall)
   launcher/                 OfficeRescue.exe: loading screen, then opens the window (C#)
   Build-Installer.ps1       builds OfficeRescue.exe and OfficeRescue-Setup.exe
-  Test-Installer.ps1        installs, starts, updates and removes it again to check it
+  Test-Installer.ps1        updates from the previous release, installs, starts and removes it again to check it
 src/                      the source, one file per part; the build joins them in file-name order
   1x  core, events         2x  helpers, probes
   3x  Office catalog       4x  checks            5x  diagnoser (ranks the causes)
@@ -149,6 +153,7 @@ src/                      the source, one file per part; the build joins them in
   9x  self-test, entry point
 build/Build-OfficeRescue.ps1   joins src/ into OfficeRescue.ps1 and parses the result
 tests/Test-OfficeRescue.ps1    runs the checks on Windows
+tests/Test-InstallerScript.ps1 checks the installer script by reading it (runs anywhere)
 tools/                    icon and installer-picture generators, lint, markup checker, check-list generator (need Python)
 assets/                   icon (SVG, PNG, ICO), installer pictures and social preview
 docs/                     how it works, list of checks, screenshots
@@ -170,16 +175,20 @@ To build the installer on Windows, open PowerShell in the repository and run:
 ```powershell
 .\installer\Build-Installer.ps1          # needs Inno Setup 6.6 or newer; offers to install it with winget
 .\installer\Test-Installer.ps1           # in a PowerShell opened as administrator: installs, starts, updates, uninstalls
+.\installer\Test-Installer.ps1 -PreviousSetupPath C:\Downloads\OfficeRescue-Setup.exe   # also tries updating from that release
 ```
 
-The result is `dist\OfficeRescue-Setup.exe`. Two GitHub Actions workflows in `.github/workflows` do the same without a personal computer. `test.yml` builds the script, checks that the committed copy matches the sources, and runs the tests on Linux and on Windows after every push. `installer.yml` builds the installer, tries it on a Windows machine (install, start, second copy, update, uninstall) and, when a version tag such as `v2.0.0` is pushed, publishes the release with `OfficeRescue-Setup.exe` and its checksum.
+The result is `dist\OfficeRescue-Setup.exe`. `tests\Test-InstallerScript.ps1` reads `installer\OfficeRescue.iss` and fails when a known installer mistake comes back, such as a "run now" entry that starts the program without administrator rights (the error 740 of version 2.0.0) or a changed AppId that would stop updates from finding the installed copy. It runs on any system with PowerShell and takes a second.
+
+Two GitHub Actions workflows in `.github/workflows` do the same without a personal computer. `test.yml` builds the script, checks that the committed copy matches the sources, and runs the tests (and the installer script check) on Linux and on Windows after every push. `installer.yml` builds the installer and tries it on a Windows machine: it downloads the latest release and updates it with the new setup (with a damaged copy, and with Windows' list entry lost), then installs on a clean PC, starts it, starts a second copy, installs over it and uninstalls. When a version tag such as `v2.0.1` is pushed, it publishes the release with `OfficeRescue-Setup.exe` and its checksum.
 
 ## Tested so far
 
 - **Engine, on a real PC:** a Windows 10 laptop whose Office install failed with `30015-2016 (32)`. The cause was a third-party security program that kept the installer's files locked. After it was removed with its own uninstaller, the tool completed the install of the Microsoft 365 apps. The live-signal logic was built from what that run showed.
 - **Automated, on Linux with PowerShell 7:** the self-test (logic, report ranking, command-line quoting, the model behind the window, launch options, the whole engine-to-window pipeline with real child processes playing the demo runs, the stop button, a crashing engine, an Excel check through the engine process). The program parses cleanly with the real PowerShell parser, and the window markup is checked with `tools/xaml_check.py`.
 - **The window, on Windows 11 (build 26100) with Windows PowerShell 5.1, as administrator:** the self-test passed with 390 checks (before the installer was added) and the window check with 57. The window opens, the four demo runs and the stop button play through it, and the pictures above come from that run.
-- **The installer:** during development the installer pages, install, update, uninstall and the "close OfficeRescue first" check were run under Wine on Linux, and the launcher's loading screen, failure messages and one-copy rule were run under Mono. The Windows build and the same steps on a real Windows machine are what the **installer** workflow does; its badge above shows whether the latest run passed. Not yet verified: how SmartScreen and antivirus programs treat a brand-new unsigned file, and Windows 10.
+- **The installer, on a real PC:** version 2.0.0 installed and opened from the Start menu with the permission prompt, as intended. Its "Open OfficeRescue now" box on the last page failed with *CreateProcess failed; code 740* (Setup started the program without administrator rights). Version 2.0.1 fixes that and adds the update path described above. That the fix works on a real PC is still to be confirmed there.
+- **The installer, in development:** the installer pages, install, update (from the published 2.0.0 over to 2.0.1, with a damaged copy, a lost list entry, a custom folder and a read-only script), repair, uninstall and the "close OfficeRescue first" check were run under Wine on Linux, and the launcher's loading screen, failure messages and one-copy rule were run under Mono. The Windows build and the same steps on a real Windows machine are what the **installer** workflow does; its badge above shows whether the latest run passed. Not yet verified: how SmartScreen and antivirus programs treat a brand-new unsigned file, and Windows 10.
 - **Not yet verified:** a real removal and install through the window on a test PC (the engine itself was field-tested once, see above), the window on Windows 10, the desktop shortcut, "Restart as administrator", the taskbar progress, and Arm PCs. If something fails, please open an issue and attach the text from `-Mode GuiCheck` (`gui-check.txt`).
 
 ## Known limits

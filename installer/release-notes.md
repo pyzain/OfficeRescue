@@ -20,6 +20,10 @@ To check that the file you have is the one GitHub built, run this in PowerShell 
 Get-FileHash .\OfficeRescue-Setup.exe -Algorithm SHA256
 ```
 
+### Already installed?
+
+Open the new `OfficeRescue-Setup.exe` over it. There is nothing to uninstall first: Setup updates the copy that is there, in the same folder, and puts back anything that went missing. Close OfficeRescue first if it is open.
+
 ### To remove it
 
 Open Settings > Apps, find OfficeRescue in the list and click Uninstall.

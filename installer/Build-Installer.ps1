@@ -14,7 +14,7 @@
     into the installer. Run installer\Test-Installer.ps1 afterwards to try the installer on this PC.
 
 .PARAMETER Version
-    Version number to build, for example 2.0.0. Defaults to the version written in src\00-header.ps1.
+    Version number to build, for example 2.0.1. Defaults to the version written in src\00-header.ps1.
 
 .PARAMETER OutDir
     Where to put the results. Defaults to the dist folder in the repository root.
@@ -124,7 +124,7 @@ function Install-InnoSetup {
 }
 
 if ([string]::IsNullOrEmpty($Version)) { $Version = Get-ToolVersion }
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw ('The version must look like 2.0.0 (got "' + $Version + '").') }
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw ('The version must look like 2.0.1 (got "' + $Version + '").') }
 Write-Host ('Building the OfficeRescue installer, version ' + $Version) -ForegroundColor White
 
 Write-Step 'Preparing the folders'
