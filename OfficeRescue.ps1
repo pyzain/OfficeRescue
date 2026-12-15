@@ -1098,6 +1098,22 @@ class FsUtil {
         return [System.IO.File]::Exists($p)
     }
 
+    # True when the path is inside Program Files (either one). OfficeRescue is installed there, but its reports belong
+    # somewhere the person can find them, so they are not written into that folder.
+    static [bool] IsUnderProgramFiles([string]$path) {
+        if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+        $full = $path
+        try { $full = [System.IO.Path]::GetFullPath($path) } catch { $full = $path }
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        foreach ($name in @('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432')) {
+            $root = [EnvUtil]::Get($name)
+            if ([string]::IsNullOrWhiteSpace($root)) { continue }
+            $prefix = $root.TrimEnd([char]'\', [char]'/') + $sep
+            if ($full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    }
+
     static [string] FirstWritable([string[]]$candidates) {
         foreach ($c in $candidates) {
             if ([string]::IsNullOrWhiteSpace($c)) { continue }
@@ -8118,8 +8134,9 @@ class Heartbeat {
     }
 }
 
-# Desktop shortcut that opens the window. It points at Windows PowerShell directly, so it works from any folder
-# the script was copied to, and its icon is written next to the user's profile so it survives moving the script.
+# Desktop shortcut that opens the window. Next to an installed copy it points at OfficeRescue.exe (the launcher with the
+# loading screen). Otherwise it points at Windows PowerShell directly, so it works from any folder the script was copied
+# to, and its icon is written next to the user's profile so it survives moving the script.
 class ShortcutMaker {
     static [string] $LastError = ''
 
@@ -8149,6 +8166,16 @@ class ShortcutMaker {
         return ''   # not reached; keeps every code path returning
     }
 
+    # The launcher that sits next to the script once OfficeRescue is installed, or '' when there is none.
+    static [string] LauncherExe([string]$scriptPath) {
+        if ([string]::IsNullOrEmpty($scriptPath)) { return '' }
+        $dir = [System.IO.Path]::GetDirectoryName($scriptPath)
+        if ([string]::IsNullOrEmpty($dir)) { return '' }
+        $exe = [EnvUtil]::Join($dir, 'OfficeRescue.exe')
+        if ([System.IO.File]::Exists($exe)) { return $exe }
+        return ''
+    }
+
     static [string] PowerShellExe() {
         $win = [Environment]::GetFolderPath('Windows')
         if (-not [string]::IsNullOrEmpty($win)) {
@@ -8176,15 +8203,22 @@ class ShortcutMaker {
                 throw 'The desktop folder was not found.'
             }
             $lnkPath = [EnvUtil]::Join($desktop, 'OfficeRescue.lnk')
-            $icon = [ShortcutMaker]::EnsureIcon()
+            $launcher = [ShortcutMaker]::LauncherExe($script)
             $shell = New-Object -ComObject WScript.Shell
             $lnk = $shell.CreateShortcut($lnkPath)
-            $lnk.TargetPath = [ShortcutMaker]::PowerShellExe()
-            $lnk.Arguments = [ShortcutMaker]::Arguments($script)
+            if ($launcher.Length -gt 0) {
+                $lnk.TargetPath = $launcher
+                $lnk.IconLocation = ($launcher + ',0')
+            }
+            else {
+                $icon = [ShortcutMaker]::EnsureIcon()
+                $lnk.TargetPath = [ShortcutMaker]::PowerShellExe()
+                $lnk.Arguments = [ShortcutMaker]::Arguments($script)
+                $lnk.WindowStyle = 7
+                if ($icon.Length -gt 0) { $lnk.IconLocation = ($icon + ',0') }
+            }
             $lnk.WorkingDirectory = [System.IO.Path]::GetDirectoryName($script)
             $lnk.Description = 'OfficeRescue: diagnose, clean and install Microsoft Office the official way'
-            $lnk.WindowStyle = 7
-            if ($icon.Length -gt 0) { $lnk.IconLocation = ($icon + ',0') }
             $lnk.Save()
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($lnk) } catch { }
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } catch { }
@@ -9858,6 +9892,54 @@ class SelfTest {
         [SelfTest]::Check('a work folder that is not clearly ours is not trusted', (-not [FsClean]::Allowed('C:\Temp\anything', $c)), '')
     }
 
+    # the installed layout: reports stay out of Program Files, and the shortcut points at the launcher
+    static [void] TestInstalledLayout() {
+        [Ui]::Step('Installed layout (Program Files)')
+        $names = @('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432')
+        $saved = @{}
+        foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+        $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-layout-test-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $pf = [System.IO.Path]::Combine($tmp, 'Program Files')
+            $pf86 = [System.IO.Path]::Combine($tmp, 'Program Files (x86)')
+            [Environment]::SetEnvironmentVariable('ProgramFiles', $pf)
+            [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', $pf86)
+            [Environment]::SetEnvironmentVariable('ProgramW6432', $null)
+
+            $app = [System.IO.Path]::Combine($pf, 'OfficeRescue')
+            [SelfTest]::Check('a folder in Program Files is recognised', [FsUtil]::IsUnderProgramFiles($app), '')
+            [SelfTest]::Check('...also in Program Files (x86)', [FsUtil]::IsUnderProgramFiles([System.IO.Path]::Combine($pf86, 'OfficeRescue')), '')
+            [SelfTest]::Check('...whatever the capitals', [FsUtil]::IsUnderProgramFiles($app.ToUpperInvariant()), '')
+            [SelfTest]::Check('a look-alike folder name is not Program Files', (-not [FsUtil]::IsUnderProgramFiles($pf + ' Tools')), '')
+            [SelfTest]::Check('a path that climbs out of Program Files is not Program Files', (-not [FsUtil]::IsUnderProgramFiles([System.IO.Path]::Combine($pf, '..', 'elsewhere'))), '')
+            [SelfTest]::Check('a folder somewhere else is not Program Files', (-not [FsUtil]::IsUnderProgramFiles([System.IO.Path]::Combine($tmp, 'Tools', 'OfficeRescue'))), '')
+            [SelfTest]::Check('an empty path is not Program Files', (-not [FsUtil]::IsUnderProgramFiles('')), '')
+
+            $c = [SelfTest]::NewCtx()
+            $c.ScriptDir = $app
+            $inApp = @([App]::OutDirCandidates($c, '') | Where-Object { $_.StartsWith($app, [System.StringComparison]::OrdinalIgnoreCase) })
+            [SelfTest]::Eq('installed copy: reports are not written next to the program', $inApp.Count, 0)
+            [SelfTest]::Check('installed copy: other folders are still offered', ([App]::OutDirCandidates($c, '').Count -ge 1), '')
+            $c.ScriptDir = [System.IO.Path]::Combine($tmp, 'Tools', 'OfficeRescue')
+            [SelfTest]::Eq('a copy in an ordinary folder keeps its reports beside itself', [App]::OutDirCandidates($c, '')[0], [System.IO.Path]::Combine($c.ScriptDir, 'OfficeRescue-Reports'))
+            $c.ScriptDir = $app
+            $asked = [System.IO.Path]::Combine($tmp, 'chosen')
+            [SelfTest]::Eq('a folder the person asked for is used as it is', [App]::OutDirCandidates($c, $asked)[0], $asked)
+
+            [void][System.IO.Directory]::CreateDirectory($app)
+            $script = [System.IO.Path]::Combine($app, 'OfficeRescue.ps1')
+            [System.IO.File]::WriteAllText($script, '# test')
+            [SelfTest]::Eq('no launcher next to the script', [ShortcutMaker]::LauncherExe($script), '')
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($app, 'OfficeRescue.exe'), 'x')
+            [SelfTest]::Eq('the launcher next to the script is found', [ShortcutMaker]::LauncherExe($script), [System.IO.Path]::Combine($app, 'OfficeRescue.exe'))
+            [SelfTest]::Eq('no script path, no launcher', [ShortcutMaker]::LauncherExe(''), '')
+        }
+        finally {
+            foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+            try { if ([System.IO.Directory]::Exists($tmp)) { [System.IO.Directory]::Delete($tmp, $true) } } catch { }
+        }
+    }
+
     # run everything
     static [void] Group([string]$name) {
         try {
@@ -9873,6 +9955,7 @@ class SelfTest {
                 'Report' { [SelfTest]::TestReport() }
                 'Diagnoser' { [SelfTest]::TestDiagnoser() }
                 'Safety' { [SelfTest]::TestSafety() }
+                'Installed' { [SelfTest]::TestInstalledLayout() }
                 'Args' { [GuiSelfTest]::TestArgs() }
                 'EventLines' { [GuiSelfTest]::TestEventLines() }
                 'Model' { [GuiSelfTest]::TestModel() }
@@ -9892,7 +9975,7 @@ class SelfTest {
         [SelfTest]::Passed = 0
         [SelfTest]::Failed = 0
         [Ui]::Head('Self-test: logic only, nothing on this PC is changed')
-        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
+        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
             [SelfTest]::Group($g)
         }
         [Ui]::Line('', '')
@@ -10534,17 +10617,23 @@ class App {
         return $p
     }
 
-    static [string] ResolveOutDir([Ctx]$ctx, [string]$requested) {
+    # Folders to try for the reports, best first. OfficeRescue's own folder is skipped when it is installed in
+    # Program Files, so the reports end up where the person can find them.
+    static [string[]] OutDirCandidates([Ctx]$ctx, [string]$requested) {
         $cands = [System.Collections.Generic.List[string]]::new()
         if (-not [string]::IsNullOrWhiteSpace($requested)) { $cands.Add($requested.Trim().Trim([char]'"')) }
         else {
-            if ($ctx.ScriptDir) { $cands.Add([System.IO.Path]::Combine($ctx.ScriptDir, 'OfficeRescue-Reports')) }
+            if ($ctx.ScriptDir -and -not [FsUtil]::IsUnderProgramFiles($ctx.ScriptDir)) { $cands.Add([System.IO.Path]::Combine($ctx.ScriptDir, 'OfficeRescue-Reports')) }
             $desk = ''
             try { $desk = [Environment]::GetFolderPath('Desktop') } catch { $desk = '' }
             if ($desk) { $cands.Add([System.IO.Path]::Combine($desk, 'OfficeRescue-Reports')) }
             $cands.Add([System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'OfficeRescue-Reports'))
         }
-        return [FsUtil]::FirstWritable($cands.ToArray())
+        return $cands.ToArray()
+    }
+
+    static [string] ResolveOutDir([Ctx]$ctx, [string]$requested) {
+        return [FsUtil]::FirstWritable([App]::OutDirCandidates($ctx, $requested))
     }
 
     static [void] Prepare([Ctx]$ctx, [string]$workReq, [string]$outReq) {

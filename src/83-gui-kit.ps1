@@ -115,8 +115,9 @@ class Heartbeat {
     }
 }
 
-# Desktop shortcut that opens the window. It points at Windows PowerShell directly, so it works from any folder
-# the script was copied to, and its icon is written next to the user's profile so it survives moving the script.
+# Desktop shortcut that opens the window. Next to an installed copy it points at OfficeRescue.exe (the launcher with the
+# loading screen). Otherwise it points at Windows PowerShell directly, so it works from any folder the script was copied
+# to, and its icon is written next to the user's profile so it survives moving the script.
 class ShortcutMaker {
     static [string] $LastError = ''
 
@@ -146,6 +147,16 @@ class ShortcutMaker {
         return ''   # not reached; keeps every code path returning
     }
 
+    # The launcher that sits next to the script once OfficeRescue is installed, or '' when there is none.
+    static [string] LauncherExe([string]$scriptPath) {
+        if ([string]::IsNullOrEmpty($scriptPath)) { return '' }
+        $dir = [System.IO.Path]::GetDirectoryName($scriptPath)
+        if ([string]::IsNullOrEmpty($dir)) { return '' }
+        $exe = [EnvUtil]::Join($dir, 'OfficeRescue.exe')
+        if ([System.IO.File]::Exists($exe)) { return $exe }
+        return ''
+    }
+
     static [string] PowerShellExe() {
         $win = [Environment]::GetFolderPath('Windows')
         if (-not [string]::IsNullOrEmpty($win)) {
@@ -173,15 +184,22 @@ class ShortcutMaker {
                 throw 'The desktop folder was not found.'
             }
             $lnkPath = [EnvUtil]::Join($desktop, 'OfficeRescue.lnk')
-            $icon = [ShortcutMaker]::EnsureIcon()
+            $launcher = [ShortcutMaker]::LauncherExe($script)
             $shell = New-Object -ComObject WScript.Shell
             $lnk = $shell.CreateShortcut($lnkPath)
-            $lnk.TargetPath = [ShortcutMaker]::PowerShellExe()
-            $lnk.Arguments = [ShortcutMaker]::Arguments($script)
+            if ($launcher.Length -gt 0) {
+                $lnk.TargetPath = $launcher
+                $lnk.IconLocation = ($launcher + ',0')
+            }
+            else {
+                $icon = [ShortcutMaker]::EnsureIcon()
+                $lnk.TargetPath = [ShortcutMaker]::PowerShellExe()
+                $lnk.Arguments = [ShortcutMaker]::Arguments($script)
+                $lnk.WindowStyle = 7
+                if ($icon.Length -gt 0) { $lnk.IconLocation = ($icon + ',0') }
+            }
             $lnk.WorkingDirectory = [System.IO.Path]::GetDirectoryName($script)
             $lnk.Description = 'OfficeRescue: diagnose, clean and install Microsoft Office the official way'
-            $lnk.WindowStyle = 7
-            if ($icon.Length -gt 0) { $lnk.IconLocation = ($icon + ',0') }
             $lnk.Save()
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($lnk) } catch { }
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } catch { }

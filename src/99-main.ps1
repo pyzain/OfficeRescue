@@ -45,17 +45,23 @@ class App {
         return $p
     }
 
-    static [string] ResolveOutDir([Ctx]$ctx, [string]$requested) {
+    # Folders to try for the reports, best first. OfficeRescue's own folder is skipped when it is installed in
+    # Program Files, so the reports end up where the person can find them.
+    static [string[]] OutDirCandidates([Ctx]$ctx, [string]$requested) {
         $cands = [System.Collections.Generic.List[string]]::new()
         if (-not [string]::IsNullOrWhiteSpace($requested)) { $cands.Add($requested.Trim().Trim([char]'"')) }
         else {
-            if ($ctx.ScriptDir) { $cands.Add([System.IO.Path]::Combine($ctx.ScriptDir, 'OfficeRescue-Reports')) }
+            if ($ctx.ScriptDir -and -not [FsUtil]::IsUnderProgramFiles($ctx.ScriptDir)) { $cands.Add([System.IO.Path]::Combine($ctx.ScriptDir, 'OfficeRescue-Reports')) }
             $desk = ''
             try { $desk = [Environment]::GetFolderPath('Desktop') } catch { $desk = '' }
             if ($desk) { $cands.Add([System.IO.Path]::Combine($desk, 'OfficeRescue-Reports')) }
             $cands.Add([System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'OfficeRescue-Reports'))
         }
-        return [FsUtil]::FirstWritable($cands.ToArray())
+        return $cands.ToArray()
+    }
+
+    static [string] ResolveOutDir([Ctx]$ctx, [string]$requested) {
+        return [FsUtil]::FirstWritable([App]::OutDirCandidates($ctx, $requested))
     }
 
     static [void] Prepare([Ctx]$ctx, [string]$workReq, [string]$outReq) {

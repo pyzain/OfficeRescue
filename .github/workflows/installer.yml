@@ -1,0 +1,88 @@
+name: installer
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    name: Build the installer and try it (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write   # only used by the release step, which runs for tags
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the version, and check the tag matches it
+        run: |
+          $text = Get-Content -Raw src/00-header.ps1
+          $m = [regex]::Match($text, '\$script:ToolVersion\s*=\s*''([0-9]+\.[0-9]+\.[0-9]+)''')
+          if (-not $m.Success) {
+            Write-Host "::error::No version number found in src/00-header.ps1"
+            exit 1
+          }
+          $version = $m.Groups[1].Value
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          Write-Host "OfficeRescue version $version"
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and "v$version" -ne $env:GITHUB_REF_NAME) {
+            Write-Host "::error::The tag is $env:GITHUB_REF_NAME but the program says $version. Make them match, then tag again."
+            exit 1
+          }
+
+      - name: Install Inno Setup
+        run: |
+          choco upgrade innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Inno Setup::choco upgrade innosetup failed ($LASTEXITCODE)"; exit 1 }
+
+      - name: Build the installer
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-Installer.ps1 -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Try the installer (install, start, update, uninstall)
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Test-Installer.ps1 -SoftLaunch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Keep the installer, its logs and the pictures taken while testing
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: OfficeRescue-installer-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            dist/OfficeRescue-Setup.exe
+            dist/SHA256SUMS.txt
+            dist/test-logs/*.log
+            dist/test-shots/*.png
+
+      - name: Publish the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = (Get-Content -Raw installer/release-notes.md).Replace('@@VERSION@@', $env:APP_VERSION)
+          [System.IO.File]::WriteAllText("$PWD/dist/release-notes.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # The release exists already (this run was repeated): replace its files.
+            gh release upload $env:GITHUB_REF_NAME dist/OfficeRescue-Setup.exe dist/SHA256SUMS.txt --clobber
+          }
+          else {
+            gh release create $env:GITHUB_REF_NAME dist/OfficeRescue-Setup.exe dist/SHA256SUMS.txt `
+              --title "OfficeRescue $env:APP_VERSION" --notes-file dist/release-notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

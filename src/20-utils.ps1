@@ -206,6 +206,22 @@ class FsUtil {
         return [System.IO.File]::Exists($p)
     }
 
+    # True when the path is inside Program Files (either one). OfficeRescue is installed there, but its reports belong
+    # somewhere the person can find them, so they are not written into that folder.
+    static [bool] IsUnderProgramFiles([string]$path) {
+        if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+        $full = $path
+        try { $full = [System.IO.Path]::GetFullPath($path) } catch { $full = $path }
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        foreach ($name in @('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432')) {
+            $root = [EnvUtil]::Get($name)
+            if ([string]::IsNullOrWhiteSpace($root)) { continue }
+            $prefix = $root.TrimEnd([char]'\', [char]'/') + $sep
+            if ($full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    }
+
     static [string] FirstWritable([string[]]$candidates) {
         foreach ($c in $candidates) {
             if ([string]::IsNullOrWhiteSpace($c)) { continue }

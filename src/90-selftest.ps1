@@ -421,6 +421,54 @@ class SelfTest {
         [SelfTest]::Check('a work folder that is not clearly ours is not trusted', (-not [FsClean]::Allowed('C:\Temp\anything', $c)), '')
     }
 
+    # the installed layout: reports stay out of Program Files, and the shortcut points at the launcher
+    static [void] TestInstalledLayout() {
+        [Ui]::Step('Installed layout (Program Files)')
+        $names = @('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432')
+        $saved = @{}
+        foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
+        $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-layout-test-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $pf = [System.IO.Path]::Combine($tmp, 'Program Files')
+            $pf86 = [System.IO.Path]::Combine($tmp, 'Program Files (x86)')
+            [Environment]::SetEnvironmentVariable('ProgramFiles', $pf)
+            [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', $pf86)
+            [Environment]::SetEnvironmentVariable('ProgramW6432', $null)
+
+            $app = [System.IO.Path]::Combine($pf, 'OfficeRescue')
+            [SelfTest]::Check('a folder in Program Files is recognised', [FsUtil]::IsUnderProgramFiles($app), '')
+            [SelfTest]::Check('...also in Program Files (x86)', [FsUtil]::IsUnderProgramFiles([System.IO.Path]::Combine($pf86, 'OfficeRescue')), '')
+            [SelfTest]::Check('...whatever the capitals', [FsUtil]::IsUnderProgramFiles($app.ToUpperInvariant()), '')
+            [SelfTest]::Check('a look-alike folder name is not Program Files', (-not [FsUtil]::IsUnderProgramFiles($pf + ' Tools')), '')
+            [SelfTest]::Check('a path that climbs out of Program Files is not Program Files', (-not [FsUtil]::IsUnderProgramFiles([System.IO.Path]::Combine($pf, '..', 'elsewhere'))), '')
+            [SelfTest]::Check('a folder somewhere else is not Program Files', (-not [FsUtil]::IsUnderProgramFiles([System.IO.Path]::Combine($tmp, 'Tools', 'OfficeRescue'))), '')
+            [SelfTest]::Check('an empty path is not Program Files', (-not [FsUtil]::IsUnderProgramFiles('')), '')
+
+            $c = [SelfTest]::NewCtx()
+            $c.ScriptDir = $app
+            $inApp = @([App]::OutDirCandidates($c, '') | Where-Object { $_.StartsWith($app, [System.StringComparison]::OrdinalIgnoreCase) })
+            [SelfTest]::Eq('installed copy: reports are not written next to the program', $inApp.Count, 0)
+            [SelfTest]::Check('installed copy: other folders are still offered', ([App]::OutDirCandidates($c, '').Count -ge 1), '')
+            $c.ScriptDir = [System.IO.Path]::Combine($tmp, 'Tools', 'OfficeRescue')
+            [SelfTest]::Eq('a copy in an ordinary folder keeps its reports beside itself', [App]::OutDirCandidates($c, '')[0], [System.IO.Path]::Combine($c.ScriptDir, 'OfficeRescue-Reports'))
+            $c.ScriptDir = $app
+            $asked = [System.IO.Path]::Combine($tmp, 'chosen')
+            [SelfTest]::Eq('a folder the person asked for is used as it is', [App]::OutDirCandidates($c, $asked)[0], $asked)
+
+            [void][System.IO.Directory]::CreateDirectory($app)
+            $script = [System.IO.Path]::Combine($app, 'OfficeRescue.ps1')
+            [System.IO.File]::WriteAllText($script, '# test')
+            [SelfTest]::Eq('no launcher next to the script', [ShortcutMaker]::LauncherExe($script), '')
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($app, 'OfficeRescue.exe'), 'x')
+            [SelfTest]::Eq('the launcher next to the script is found', [ShortcutMaker]::LauncherExe($script), [System.IO.Path]::Combine($app, 'OfficeRescue.exe'))
+            [SelfTest]::Eq('no script path, no launcher', [ShortcutMaker]::LauncherExe(''), '')
+        }
+        finally {
+            foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+            try { if ([System.IO.Directory]::Exists($tmp)) { [System.IO.Directory]::Delete($tmp, $true) } } catch { }
+        }
+    }
+
     # run everything
     static [void] Group([string]$name) {
         try {
@@ -436,6 +484,7 @@ class SelfTest {
                 'Report' { [SelfTest]::TestReport() }
                 'Diagnoser' { [SelfTest]::TestDiagnoser() }
                 'Safety' { [SelfTest]::TestSafety() }
+                'Installed' { [SelfTest]::TestInstalledLayout() }
                 'Args' { [GuiSelfTest]::TestArgs() }
                 'EventLines' { [GuiSelfTest]::TestEventLines() }
                 'Model' { [GuiSelfTest]::TestModel() }
@@ -455,7 +504,7 @@ class SelfTest {
         [SelfTest]::Passed = 0
         [SelfTest]::Failed = 0
         [Ui]::Head('Self-test: logic only, nothing on this PC is changed')
-        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
+        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
             [SelfTest]::Group($g)
         }
         [Ui]::Line('', '')

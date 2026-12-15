@@ -90,13 +90,26 @@ The top three go to the window as `cause` events. A cause can say that running t
 
 `-Demo Success|Quiet|Locked|DiskErrors` plays a scripted run through the same events, without touching the PC. The window's **Demo** button uses it, and so do the tests. `-DemoFast` skips the waiting.
 
+## The installer
+
+Most people never see the script. They download `OfficeRescue-Setup.exe` from the Releases page. Four small pieces take them from the download to the window:
+
+1. **Setup** (`installer/OfficeRescue.iss`, built with Inno Setup). It shows the OfficeRescue loading picture, then a short wizard: what OfficeRescue is, a numbered "before you start" checklist, and a last page that says what happens next. It installs into Program Files and adds the Start menu entry, the desktop icon and an entry under Settings > Apps. Program Files is on purpose: the window runs with administrator rights, so nobody without those rights may be able to change the files it runs.
+2. **OfficeRescue.exe** (`installer/launcher`, C#, built with the compiler that comes with Windows). It asks Windows for administrator rights once, shows a loading screen, starts `OfficeRescue.ps1` with Windows PowerShell and no console window, and hands over when the window appears. The status line on the loading screen never promises a time; it says honestly when a slow PC needs longer. If PowerShell stops before a window appears, it says why in plain words and saves the details in `%TEMP%\OfficeRescue-launch.log`.
+3. **One copy at a time.** The launcher holds the name `Global\OfficeRescue.Launcher` while it runs and the engine holds `Global\OfficeRescue.Engine` while it works. A second launch brings the open window forward, and Setup and the uninstaller ask the person to close OfficeRescue first, because it may be in the middle of repairing Office.
+4. **The script** (`OfficeRescue.ps1`), unchanged, with one difference: an installed copy keeps its reports in an `OfficeRescue-Reports` folder on the desktop, because Program Files is not a place people look.
+
+The build (`installer/Build-Installer.ps1`) and the test (`installer/Test-Installer.ps1`) run on a Windows machine, locally or in the `installer` workflow on GitHub. The test installs, starts, starts a second copy, tries a second installer while OfficeRescue is open, installs over the top and uninstalls. It never touches Office.
+
 ## Tests
 
 | What | How |
 | --- | --- |
 | Logic, quoting, catalog, report ranking, safety allow-lists | `-Mode SelfTest` |
+| Installed layout: reports stay out of Program Files, the shortcut finds the launcher | `-Mode SelfTest` (group `Installed`) |
 | Window model, launch options, markup structure, event round trip | `-Mode SelfTest` (groups `Args` to `Drawing`) |
 | Engine to window pipeline with a real child process | `-Mode SelfTest` (groups `Pipeline`, `TemplateRun`) |
 | The real window on Windows | `-Mode GuiCheck` |
+| Installer: build, install, start, second copy, update, uninstall | `installer\Test-Installer.ps1` (also the `installer` workflow) |
 | Markup structure, resources, names | `python3 tools/xaml_check.py` |
 | Static check of the PowerShell classes | `python3 tools/lint.py OfficeRescue.ps1` |

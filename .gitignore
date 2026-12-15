@@ -4,6 +4,9 @@ OfficeRescue-Reports/
 __pycache__/
 *.pyc
 
+# output of installer/Build-Installer.ps1 (the installer is published as a release, not committed)
+dist/
+
 # editor and system files
 .vscode/
 .idea/
