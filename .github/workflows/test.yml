@@ -1,0 +1,49 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Build and self-test (PowerShell 7 on Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: pwsh
+        run: ./build/Build-OfficeRescue.ps1
+
+      - name: The committed OfficeRescue.ps1 is what the source builds
+        run: git diff --exit-code -- OfficeRescue.ps1
+
+      - name: Self-test
+        shell: pwsh
+        run: ./OfficeRescue.ps1 -Mode SelfTest -NoElevate
+
+      - name: Window markup
+        run: python3 tools/xaml_check.py
+
+  windows:
+    name: Self-test and window check (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Self-test
+        shell: powershell
+        run: ./OfficeRescue.ps1 -Mode SelfTest -NoElevate
+
+      - name: Window check
+        shell: powershell
+        run: ./OfficeRescue.ps1 -Mode GuiCheck -NoElevate
+
+      - name: Keep the pictures of the window
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-check
+          path: OfficeRescue-Reports/gui-check
+          if-no-files-found: ignore
