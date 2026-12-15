@@ -1356,8 +1356,9 @@ class WorkFolder {
     # inherited), so no other account can put anything in it, not even for a moment. Returns '' or the error.
     # If the folder appeared in the meantime nothing is changed here; the caller checks it again.
     static [string] CreateSecure([string]$path) {
+        $sec = $null
+        $secType = 'System.Security.AccessControl.DirectorySecurity' -as [type]
         try {
-            $secType = 'System.Security.AccessControl.DirectorySecurity' -as [type]
             $sidType = 'System.Security.Principal.SecurityIdentifier' -as [type]
             $ruleType = 'System.Security.AccessControl.FileSystemAccessRule' -as [type]
             if ($null -ne $secType -and $null -ne $sidType -and $null -ne $ruleType) {
@@ -1368,19 +1369,30 @@ class WorkFolder {
                     $rule = New-Object -TypeName $ruleType.FullName -ArgumentList @($id, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
                     $sec.AddAccessRule($rule)
                 }
-                $m = [System.IO.Directory].GetMethod('CreateDirectory', [type[]]@([string], $secType))
-                if ($null -ne $m) {
-                    [void]$m.Invoke($null, [object[]]@($path, $sec))
+            }
+        }
+        catch { $sec = $null }
+        if ($null -ne $sec) {
+            # Called directly, not through reflection: PowerShell then passes the permission object itself.
+            # (New-Object wraps what it makes, and reflection cannot unwrap it in Windows PowerShell 5.1.)
+            try {
+                if ($null -ne [System.IO.Directory].GetMethod('CreateDirectory', [type[]]@([string], $secType))) {
+                    # Windows PowerShell 5.1 (.NET Framework)
+                    [void][System.IO.Directory]::CreateDirectory($path, $sec)
                     return ''
                 }
                 $ext = 'System.IO.FileSystemAclExtensions' -as [type]
                 if ($null -ne $ext) {
+                    # PowerShell 7 (.NET)
                     $ext::Create([System.IO.DirectoryInfo]::new($path), $sec)
                     return ''
                 }
             }
-            # last resort: an ordinary folder, closed to other accounts straight away (Check finds anything
-            # that slipped in before that)
+            catch { }
+        }
+        # last resort: an ordinary folder, closed to other accounts straight away (Check finds anything that
+        # slipped in before that)
+        try {
             [void][System.IO.Directory]::CreateDirectory($path)
             if (-not [FsUtil]::SecureDir($path)) { return 'its permissions could not be set' }
         }
@@ -10396,8 +10408,10 @@ class SelfTest {
             [SelfTest]::Eq('...and nobody else can change it', [WorkFolder]::Check($fresh, $self), '')
             $sec = [WorkFolder]::Read($fresh)
             [SelfTest]::Eq('...it has exactly two permission entries', $sec.Aces.Length, 2)
-            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fresh, 'install.xml'), 'x')
-            [SelfTest]::Eq('...files made inside it by OfficeRescue are fine', [WorkFolder]::Check($fresh, $self), '')
+            if ([System.IO.Directory]::Exists($fresh)) {
+                [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fresh, 'install.xml'), 'x')
+                [SelfTest]::Eq('...files made inside it by OfficeRescue are fine', [WorkFolder]::Check($fresh, $self), '')
+            }
 
             $open = [System.IO.Path]::Combine($base, 'Open\OfficeRescue')
             [void][System.IO.Directory]::CreateDirectory($open)

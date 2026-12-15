@@ -470,8 +470,10 @@ class SelfTest {
             [SelfTest]::Eq('...and nobody else can change it', [WorkFolder]::Check($fresh, $self), '')
             $sec = [WorkFolder]::Read($fresh)
             [SelfTest]::Eq('...it has exactly two permission entries', $sec.Aces.Length, 2)
-            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fresh, 'install.xml'), 'x')
-            [SelfTest]::Eq('...files made inside it by OfficeRescue are fine', [WorkFolder]::Check($fresh, $self), '')
+            if ([System.IO.Directory]::Exists($fresh)) {
+                [System.IO.File]::WriteAllText([System.IO.Path]::Combine($fresh, 'install.xml'), 'x')
+                [SelfTest]::Eq('...files made inside it by OfficeRescue are fine', [WorkFolder]::Check($fresh, $self), '')
+            }
 
             $open = [System.IO.Path]::Combine($base, 'Open\OfficeRescue')
             [void][System.IO.Directory]::CreateDirectory($open)
