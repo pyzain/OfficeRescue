@@ -4676,7 +4676,7 @@ class FailureAnalyzer {
         $disk = @($ev.Events | Where-Object { $_.Kind -eq 'Disk' -or $_.Kind -eq 'FileSystem' })
         if ($disk.Count -gt 0) {
             $first = $disk[0].Line()
-            $c = [Cause]::new('DISK.ERRORS', 3, 'Windows logged disk errors while this was running', ([string]$disk.Count + ' disk or file-system error event(s) appeared since the run started, for example: ' + $first + '. This points at the drive, its cable or its controller, not at the network or at Office.'), 'Back up your important files now. Run  chkdsk C: /scan  and check the drive health in the report (SMART). If the system drive is the faulty one, replace it; if only the work folder drive is faulty, choose another drive for the work folder.')
+            $c = [Cause]::new('DISK.ERRORS', 3, 'Windows logged disk errors while this was running', ([string]$disk.Count + ' disk or file-system error event(s) appeared since the run started, for example: ' + $first + '. This points at the drive, its cable or its controller, not at the network or at Office.'), 'Back up your important files now. Run "chkdsk C: /scan" and check the drive health in the report (SMART). If the system drive is the faulty one, replace it; if only the work folder drive is faulty, choose another drive for the work folder.')
             $c.NoRetry = $true
             $list.Add($c)
         }
@@ -6032,7 +6032,7 @@ class DemoEngine {
         [EventBus]::Phase('clean', 'skip', 'No old Office found')
         $this.Download(1200000000, $true)
         [Ui]::Warn('Windows logged new disk errors while this was running.')
-        $c = [Cause]::new('DISK.ERRORS', 3, 'Windows logged disk errors while this was running', '4 disk or file-system error event(s) appeared since the run started, for example: 14:52:08  disk 153: The IO operation at logical block address 0x1a2b3c4 for Disk 0 was retried. This points at the drive, its cable or its controller, not at the network or at Office.', 'Back up your important files now. Run  chkdsk C: /scan  and check the drive health in the report (SMART). If the system drive is the faulty one, replace it; if only the work folder drive is faulty, choose another drive for the work folder.')
+        $c = [Cause]::new('DISK.ERRORS', 3, 'Windows logged disk errors while this was running', '4 disk or file-system error event(s) appeared since the run started, for example: 14:52:08  disk 153: The IO operation at logical block address 0x1a2b3c4 for Disk 0 was retried. This points at the drive, its cable or its controller, not at the network or at Office.', 'Back up your important files now. Run "chkdsk C: /scan" and check the drive health in the report (SMART). If the system drive is the faulty one, replace it; if only the work folder drive is faulty, choose another drive for the work folder.')
         $c.NoRetry = $true
         $this.GoQuiet([Cause[]]@($c), 'download')
         return [int][ExitCode]::Failed

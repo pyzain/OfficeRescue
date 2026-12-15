@@ -1,15 +1,20 @@
 # OfficeRescue
 
+[![test](https://github.com/pyzain/OfficeRescue/actions/workflows/test.yml/badge.svg)](https://github.com/pyzain/OfficeRescue/actions/workflows/test.yml)
+
 OfficeRescue fixes Microsoft Office installs that will not finish. It checks the PC, removes the broken Office the official way, installs a fresh copy, and shows at every moment whether anything is really happening. When something is wrong it names the cause instead of saying "try again later".
 
-<!--
-Screenshots: run `-Mode GuiCheck`, copy the pictures from OfficeRescue-Reports\gui-check into docs/screenshots,
-then remove this comment and add lines such as:
-![Home](docs/screenshots/home.png)
-![A run in progress](docs/screenshots/run-live.png)
--->
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="The start page" width="49%">
+  <img src="docs/screenshots/run-live.png" alt="A run in progress, with the live heartbeat" width="49%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/run-success.png" alt="A finished run" width="49%">
+  <img src="docs/screenshots/run-quiet.png" alt="A failed run with the cause named" width="49%">
+</p>
+<p align="center"><sub>The start page, a run in progress, a finished run, and a failed run with its cause named. The runs are the built-in demo, so nothing was changed on the PC.</sub></p>
 
-> **Status, v2.0.0.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The window was added afterwards and is covered by automated tests, but it has not yet been run on Windows by the author. See [Tested so far](#tested-so-far).
+> **Status, v2.0.0.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The window passes its automated checks on Windows 11, and the demo runs play through it. A full removal and install through the window has not yet been done on a test PC. See [Tested so far](#tested-so-far).
 
 ## The problem
 
@@ -56,7 +61,7 @@ Windows asks for permission once (the administrator prompt) and opens the Office
 
 1. Choose what to do. For a broken install, leave **Fix Office for me** selected.
 2. Choose the product and the apps. Microsoft 365 with Word, Excel and PowerPoint is preselected.
-3. Press **Start**. The window explains what will happen and asks once before it changes anything.
+3. Press the green button at the bottom right. It is named after your choice, for example **Fix Office**. The window explains what will happen and asks once before it changes anything.
 4. Watch the run page. The banner at the top tells you in one word whether work is going on, and the steps on the left show where it is.
 5. At the end the window says what happened and what to do next. If the install fails, the cause is shown in red with the fix.
 
@@ -130,13 +135,14 @@ powershell -NoProfile -File tests\Test-OfficeRescue.ps1
 
 `Test-OfficeRescue.ps1` runs the self-test (`-Mode SelfTest`, about 380 checks that change nothing on the PC) and the window check (`-Mode GuiCheck`, which builds the window without showing it, plays the demo runs through it and saves a picture of each page). The Python tools in `tools/` are optional: `lint.py` (needs `pip install tree-sitter tree-sitter-powershell`), `xaml_check.py`, `make_icon.py` (needs Pillow and librsvg) and `make_check_list.py`.
 
-A GitHub Actions workflow in `.github/workflows` runs the build and the tests on Windows after every push.
+A GitHub Actions workflow in `.github/workflows` builds the script, checks that the committed copy matches the sources, and runs the tests on Linux and on Windows after every push.
 
 ## Tested so far
 
 - **Engine, on a real PC:** a Windows 10 laptop whose Office install failed with `30015-2016 (32)`. The cause was a third-party security program that kept the installer's files locked. After it was removed with its own uninstaller, the tool completed the install of the Microsoft 365 apps. The live-signal logic was built from what that run showed.
 - **Automated, on Linux with PowerShell 7:** the self-test (logic, report ranking, command-line quoting, the model behind the window, launch options, the whole engine-to-window pipeline with real child processes playing the demo runs, the stop button, a crashing engine, an Excel check through the engine process). The program parses cleanly with the real PowerShell parser, and the window markup is checked with `tools/xaml_check.py`.
-- **Not yet verified on Windows:** how the window looks and behaves (drawing, buttons, taskbar progress), the desktop shortcut, "Restart as administrator", and the new code under Windows PowerShell 5.1. The workflow in `.github/workflows` and `-Mode GuiCheck` are meant to settle this; please open an issue with `gui-check.txt` if something fails.
+- **The window, on Windows 11 (build 26100) with Windows PowerShell 5.1, as administrator:** the self-test passes with 390 checks and the window check passes with 57. The window opens, the four demo runs and the stop button play through it, and the pictures above come from that run.
+- **Not yet verified:** a real removal and install through the window on a test PC (the engine itself was field-tested once, see above), the window on Windows 10, the desktop shortcut, "Restart as administrator", the taskbar progress, and Arm PCs. If something fails, please open an issue and attach the text from `-Mode GuiCheck` (`gui-check.txt`).
 
 ## Known limits
 
