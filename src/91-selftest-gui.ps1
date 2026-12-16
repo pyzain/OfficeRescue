@@ -322,6 +322,129 @@ class GuiSelfTest {
         [SelfTest]::Lacks('no dry-run unless asked', $b, '-DryRun')
     }
 
+    # the "can fix" list, repair runs and what comes next
+    static [void] TestFixes() {
+        [Ui]::Step('Fix it for me: offers, repair runs and the next step')
+        $t0 = [GuiSelfTest]::T0()
+        $m = [RunModel]::new()
+        $m.Action = 'Diagnose'
+        $m.Apply([GuiSelfTest]::E('offer', @{ id = 'SERVICES'; title = 'Turn needed Windows services back on'; what = 'w'; time = 'a few seconds'; minutes = 1; restart = $false; internet = $false; ticked = $true; caution = ''; reason = 'Windows Installer service is disabled' }), $t0)
+        $m.Apply([GuiSelfTest]::E('offer', @{ id = 'WINHEALTH'; title = 'Repair Windows system files'; what = 'w'; time = '15 to 45 minutes'; minutes = 45; restart = $true; internet = $true; ticked = $true; caution = 'c'; reason = 'r' }), $t0)
+        $m.Apply([GuiSelfTest]::E('offer', @{ id = 'WINHEALTH'; title = 'Repair Windows system files'; what = 'w2'; time = '15 to 45 minutes'; minutes = 45; restart = $true; internet = $true; ticked = $false; caution = 'c'; reason = 'r' }), $t0)
+        [SelfTest]::Eq('offers are kept, once per repair', $m.Offers.Count, 2)
+        [SelfTest]::Check('...the newest version wins', ((-not $m.Offers[1].Ticked) -and $m.Offers[1].What -eq 'w2'), '')
+        [SelfTest]::Eq('...in the order they came', $m.Offers[0].Id, 'SERVICES')
+        $m.Apply([GuiSelfTest]::E('health', @{ office = 'none'; blockers = 0 }), $t0)
+        $m.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'No Office is installed yet.' }), $t0)
+        [SelfTest]::Has('after a check with offers, the next step is to tick and fix', $m.Next(), 'Fix the ticked problems')
+        [SelfTest]::Eq('no Office and nothing blocking: next is Fix Office for me', $m.NextAction(), 'Auto')
+        $m.Apply([GuiSelfTest]::E('finding', @{ id = 'PEND.REBOOT'; severity = 'Fail'; title = 'restart pending'; detail = ''; fix = ''; blocking = $true }), $t0)
+        [SelfTest]::Eq('...but not while something still blocks the install', $m.NextAction(), '')
+        [SelfTest]::Check('a pending restart shows the restart button', $m.NeedsRestart(), '')
+
+        $h = [RunModel]::new()
+        $h.Action = 'Diagnose'
+        $h.Apply([GuiSelfTest]::E('health', @{ office = 'healthy'; blockers = 0 }), $t0)
+        $h.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'Office is installed and looks healthy. Nothing needs fixing.' }), $t0)
+        [SelfTest]::Eq('a healthy Office needs no next step', $h.NextAction(), '')
+        [SelfTest]::Has('...and the advice says nothing was changed', $h.Next(), 'Nothing was changed')
+        [SelfTest]::Check('...and no restart', (-not $h.NeedsRestart()), '')
+
+        $r = [RunModel]::new()
+        $r.Action = 'Repair'
+        $r.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'fix-services'; title = 'Turn needed Windows services back on' }, @{ id = 'fix-winhealth'; title = 'Repair Windows system files' }) }), $t0)
+        $r.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-services'; state = 'start'; note = '' }), $t0)
+        $r.Apply([GuiSelfTest]::E('progress', @{ text = 'Windows repair (DISM): 62%, 4m'; done = 62; total = 100 }), $t0)
+        [SelfTest]::Eq('repair progress is a percentage', $r.ProgressTotal, 100)
+        $r.Apply([GuiSelfTest]::E('fixed', @{ id = 'SERVICES'; title = 'Turn needed Windows services back on'; state = 'fixed'; message = 'Turned back on: Windows Installer.'; restart = $false }), $t0)
+        $r.Apply([GuiSelfTest]::E('fixed', @{ id = 'WINHEALTH'; title = 'Repair Windows system files'; state = 'fixed'; message = 'Repaired.'; restart = $true }), $t0)
+        $r.Apply([GuiSelfTest]::E('health', @{ office = 'none'; blockers = 0 }), $t0)
+        $r.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'All done.' }), $t0)
+        [SelfTest]::Eq('each repair result is kept', $r.Fixes.Count, 2)
+        [SelfTest]::Eq('a fixed repair is drawn in green', $r.Fixes[0].Tone(), 'good')
+        [SelfTest]::Eq('...and labelled in words', $r.Fixes[0].Label(), 'Fixed')
+        [SelfTest]::Check('a repair that needs a restart shows the restart button', $r.NeedsRestart(), '')
+        [SelfTest]::Has('...and the advice says to restart, then what comes next', $r.Next(), 'Restart Windows now')
+        [SelfTest]::Has('...which is Fix Office for me', $r.Next(), 'Fix Office for me')
+        [SelfTest]::Eq('after the repairs, next is Fix Office for me', $r.NextAction(), 'Auto')
+        $f2 = [FixRow]::new()
+        $f2.State = 'failed'
+        [SelfTest]::Eq('a failed repair is drawn in red', $f2.Tone(), 'bad')
+        $r.Fixes.Add($f2)
+        [SelfTest]::Eq('no next step while a repair failed', $r.NextAction(), '')
+        [SelfTest]::Has('the summary lists the repairs', $r.SummaryText(), '[Fixed] Repair Windows system files')
+
+        $cl = [RunModel]::new()
+        $cl.Action = 'Clean'
+        $cl.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'Office is removed.' }), $t0)
+        [SelfTest]::Eq('after removing Office, next is Install Office', $cl.NextAction(), 'Install')
+        $cr = [RunModel]::new()
+        $cr.Action = 'Clean'
+        $cr.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'Office is removed. Restart Windows.' }), $t0)
+        [SelfTest]::Eq('...also when Windows must restart first', $cr.NextAction(), 'Install')
+        $ar = [RunModel]::new()
+        $ar.Action = 'Auto'
+        $ar.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'preflight'; title = 'Check this PC' }, @{ id = 'install'; title = 'Install Office' }) }), $t0)
+        $ar.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'Restart Windows first.' }), $t0)
+        [SelfTest]::Eq('a fix stopped for a restart goes on after it', $ar.NextAction(), 'Auto')
+        $ai = [RunModel]::new()
+        $ai.Action = 'Auto'
+        $ai.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'preflight'; title = 'Check this PC' }, @{ id = 'install'; title = 'Install Office' }) }), $t0)
+        $ai.Apply([GuiSelfTest]::E('phase', @{ id = 'install'; state = 'ok'; note = 'Installed' }), $t0)
+        $ai.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'Installed. Restart Windows.' }), $t0)
+        [SelfTest]::Eq('...but not once Office is installed', $ai.NextAction(), '')
+        $dm = [RunModel]::new()
+        $dm.Action = 'Repair'
+        $dm.Demo = $true
+        $dm.Apply([GuiSelfTest]::E('fixed', @{ id = 'WINHEALTH'; title = 'x'; state = 'fixed'; message = 'm'; restart = $true }), $t0)
+        $dm.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'demo' }), $t0)
+        [SelfTest]::Eq('a demo never suggests a next step', $dm.NextAction(), '')
+        [SelfTest]::Has('...and says Windows is not really restarted', $dm.Next(), 'This was a demo')
+
+        $a = [RunModel]::new()
+        $a.Action = 'Auto'
+        $a.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'preflight'; title = 'Check this PC' }, @{ id = 'clean'; title = 'Remove old Office' }) }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'preflight'; state = 'start'; note = '' }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-dns'; state = 'start'; note = '' }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-dns'; state = 'ok'; note = 'The cache is cleared.' }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-clock'; state = 'start'; note = '' }), $t0)
+        [SelfTest]::Eq('a repair made on the way sits right below the check', $a.Steps[1].Id, 'fix-dns')
+        [SelfTest]::Eq('...the next one below it', $a.Steps[2].Id, 'fix-clock')
+        [SelfTest]::Eq('...and the plan''s next step after them', $a.Steps[3].Id, 'clean')
+        [SelfTest]::Eq('a repair step gets its readable title', $a.Steps[1].Title, ([RepairCatalog]::Find('DNS')).Title)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'preflight'; state = 'note'; note = 'Checking this PC again' }), $t0)
+        [SelfTest]::Eq('back to the check when it says so', $a.PhaseId, 'preflight')
+
+        # what the window asks before repairs start
+        $o = [LaunchOptions]::new()
+        $o.Action = 'Repair'
+        [SelfTest]::Has('nothing ticked is a problem', ($o.Problems() -join ' '), 'Tick at least one')
+        $o.Fix = [string[]]@('WINHEALTH', 'DNS')
+        [SelfTest]::Eq('the ticked repairs make no problem', $o.Problems().Length, 0)
+        [SelfTest]::Check('repairs change the system', $o.ChangesSystem(), '')
+        [SelfTest]::Eq('the headline', $o.Headline(), 'Fix this PC')
+        $ask = $o.Confirmation()
+        [SelfTest]::Has('the question lists the repairs in run order', $ask, '1. Clear the network name cache')
+        [SelfTest]::Has('...with the time', $ask, '15 to 45 minutes')
+        [SelfTest]::Has('...the restart', $ask, 'restart at the end')
+        [SelfTest]::Has('...and to save work first', $ask, 'Save your work')
+        $args1 = ' ' + ($o.ToArgs('x.ps1', '', '', '', 0) -join ' ') + ' '
+        [SelfTest]::Has('arguments: repair mode', $args1, ' -Mode Repair ')
+        [SelfTest]::Has('arguments: the ticked repairs', $args1, ' -Fix WINHEALTH,DNS ')
+        $o.Fix = [string[]]@('OFFICEQUICK')
+        $o.OpenApps = [string[]]@('Word')
+        [SelfTest]::Has('Office''s repair names the open apps it closes', $o.Confirmation(), 'Open now: Word')
+        $o.Fix = [string[]]@('DNS')
+        [SelfTest]::Lacks('...other repairs do not close Office', $o.Confirmation(), 'Open now')
+        $o.Fix = [string[]]@()
+        $o.Demo = 'Fixes'
+        [SelfTest]::Eq('a repair demo needs nothing ticked', $o.Problems().Length, 0)
+        $d = [LaunchOptions]::new()
+        $d.Action = 'Diagnose'
+        [SelfTest]::Has('the check says it lists what can be fixed', $d.Summary(), 'what OfficeRescue can fix')
+        [SelfTest]::Has('Fix Office says it fixes small problems first', ([LaunchOptions]::new()).Confirmation(), 'fix small problems')
+    }
+
     static [void] TestDrawing() {
         [Ui]::Step('Drawing helpers (heartbeat trace, icon, markup)')
         $pts = [Heartbeat]::Points(0.0, 1.0, 200.0, 56.0, 100)
@@ -394,11 +517,15 @@ class GuiSelfTest {
             try { [void][xml][GuiXaml]::StepRow($st) } catch { $ok = $false }
             [SelfTest]::Check('step row "' + $st + '" is well-formed', $ok, '')
         }
-        foreach ($tone in @('info', 'warn', 'bad')) {
+        foreach ($tone in @('info', 'warn', 'bad', 'good')) {
             $ok = $true
             try { [void][xml][GuiXaml]::FindingCard($tone) } catch { $ok = $false }
             [SelfTest]::Check('finding card "' + $tone + '" is well-formed', $ok, '')
         }
+        $fr = $null
+        try { $fr = [xml][GuiXaml]::FixRow() } catch { $fr = $null }
+        [SelfTest]::Check('the "can fix" row is well-formed', ($null -ne $fr), '')
+        if ($null -ne $fr) { [SelfTest]::Eq('...a tick box holding three lines of text', $fr.DocumentElement.FirstChild.ChildNodes.Count, 3) }
         $ok = $true
         try { [void][xml][GuiXaml]::CauseCard() } catch { $ok = $false }
         [SelfTest]::Check('cause card is well-formed', $ok, '')
@@ -488,7 +615,24 @@ class GuiSelfTest {
             [SelfTest]::Eq('the "found a blocker" demo fails cleanly', $ctl2.Model.Outcome, 'failed')
             [SelfTest]::Check('...with a blocking finding', $ctl2.Model.HasBlockingFinding(), '')
             [SelfTest]::Check('...whose title names the problem', (@($ctl2.Model.Findings | Where-Object { $_.Title -like '*Segurazo*' }).Count -ge 1), '')
+            [SelfTest]::Check('...and the window is told what it can fix', (@($ctl2.Model.Offers | Where-Object { $_.Id -eq 'SERVICES' }).Count -eq 1), '')
+            [SelfTest]::Has('...and how to start that', $ctl2.Model.Next(), 'Fix the ticked problems')
             $ctl2.Dispose()
+
+            $viewF = [RecordingView]::new()
+            $ctlF = [GuiSelfTest]::NewController($viewF, $work)
+            $oF = [LaunchOptions]::new()
+            $oF.Action = 'Repair'
+            $oF.Demo = 'Fixes'
+            $oF.DemoFast = $true
+            [SelfTest]::Check('the repair demo starts', $ctlF.Launch($oF, [datetime]::Now), '')
+            [void][GuiSelfTest]::Drive($ctlF, 120)
+            [SelfTest]::Eq('the repair demo ends asking for a restart', $ctlF.Model.Outcome, 'restart')
+            [SelfTest]::Eq('...with one step per repair', $ctlF.Model.Steps.Count, 3)
+            [SelfTest]::Eq('...and one result per repair', $ctlF.Model.Fixes.Count, 3)
+            [SelfTest]::Eq('...every step ended ok', @($ctlF.Model.Steps | Where-Object { $_.State -ne 'ok' }).Count, 0)
+            [SelfTest]::Has('...and it says it was a demo', $ctlF.Model.Next(), 'This was a demo')
+            $ctlF.Dispose()
 
             $view3 = [RecordingView]::new()
             $ctl3 = [GuiSelfTest]::NewController($view3, $work)

@@ -283,8 +283,12 @@ class App {
         $diag = [Diagnoser]::new($ctx, $state)
         $diag.Run($false)
         $hyps = $diag.Hypotheses()
-        $next = $diag.Recommend($hyps)
+        $offers = [App]::OffersFor($ctx, $state, 'Diagnose')
+        $next = $diag.Recommend($hyps, $offers.Length)
         [App]::PrintSummary($ctx, $hyps, $next)
+        [App]::PublishOffers($ctx, $offers)
+        $health = $diag.OfficeHealth()
+        [EventBus]::Emit('health', @{ office = $health; blockers = [int]@($ctx.Report.Blockers()).Count })
         $paths = [App]::WriteReports($ctx, $hyps, $next)
         [Ui]::Line('', '')
         if ($paths.Length -ge 2) {
@@ -292,8 +296,153 @@ class App {
             [Ui]::Info('Machine-readable copy: ' + $paths[1])
         }
         [EventBus]::Phase('diagnose', 'ok', 'Report saved')
-        $ctx.ResultMessage = 'The health report is ready.'
+        $ctx.ResultMessage = [App]::CheckHeadline($ctx, $health, $offers.Length)
+        $rc = [int][ExitCode]::Success
+        # someone at the keyboard (the text menu, or -Mode Diagnose in a console) can fix right away
+        if ($ctx.Interactive -and (-not [EventBus]::Enabled) -and $offers.Length -gt 0 -and $ctx.IsAdmin -and (-not $failure)) {
+            $ticked = [System.Collections.Generic.List[string]]::new()
+            foreach ($o in $offers) { if ($o.Ticked) { $ticked.Add($o.Id) } }
+            if ($ticked.Count -gt 0) {
+                [Ui]::Line('', '')
+                if ([Ui]::Confirm('Fix the ticked problems now (' + ($ticked.ToArray() -join ', ') + ')?', $false, $true)) {
+                    $ctx.Fix = ($ticked.ToArray() -join ',')
+                    $lock = [object]'none'
+                    if (-not $ctx.DryRun) { $lock = [App]::TakeEngineLock() }
+                    if ($null -eq $lock) {
+                        [Ui]::Fail('Another OfficeRescue run is already working on this PC. When it has finished: .\OfficeRescue.ps1 -Mode Repair -Fix ' + $ctx.Fix)
+                    }
+                    else {
+                        $keep = $ctx.ResultMessage
+                        $askedAlready = $ctx.Yes
+                        $ctx.Yes = $true
+                        try { $rc = [App]::Repair($ctx) }
+                        finally {
+                            $ctx.Yes = $askedAlready
+                            [App]::ReleaseEngineLock($lock)
+                        }
+                        if ([string]::IsNullOrEmpty($ctx.ResultMessage)) { $ctx.ResultMessage = $keep }
+                    }
+                }
+            }
+        }
+        return $rc
+    }
+
+    # One line for the end of a check: the verdict, and whether OfficeRescue can fix things.
+    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable) {
+        $b = @($ctx.Report.Blockers()).Count
+        $fix = ''
+        if ($fixable -eq 1) { $fix = ' OfficeRescue can fix 1 problem for you: see below.' }
+        elseif ($fixable -gt 1) { $fix = ' OfficeRescue can fix ' + [string]$fixable + ' problems for you: see below.' }
+        if ($b -gt 0) { return ([string]$b + ' problem(s) would stop an Office install.' + $fix) }
+        if ($health -eq 'healthy') {
+            if ($fixable -gt 0) { return ('Office is installed and looks healthy.' + $fix) }
+            return 'Office is installed and looks healthy. Nothing needs fixing.'
+        }
+        if ($health -eq 'broken') { return ('Office on this PC is damaged or half removed. Next: Fix Office for me.' + $fix) }
+        return ('No Office is installed yet. Next: Fix Office for me.' + $fix)
+    }
+
+    # The repairs that answer what the checks found. They are kept in the report and shown to the person.
+    static [RepairInfo[]] OffersFor([Ctx]$ctx, [OfficeState]$state, [string]$mode) {
+        $office = ''
+        if ($state.C2RProducts.Count -gt 0 -and $state.ClientExeExists) { $office = 'c2r' }
+        $managed = $false
+        try { $managed = [RepairCatalog]::IsManaged() } catch { $managed = $false }
+        $offers = [RepairCatalog]::Offers([object[]]$ctx.Report.Findings.ToArray(), $office, $mode, $managed, $ctx.Freeable, $ctx.Recycle)
+        $ctx.Report.Offers = $offers
+        return $offers
+    }
+
+    static [void] PublishOffers([Ctx]$ctx, [RepairInfo[]]$offers) { [RepairCatalog]::Publish($ctx, $offers) }
+
+    # The quick, harmless repairs "Fix Office for me" makes by itself on its way.
+    static [string[]] QuickFixIds([Ctx]$ctx, [OfficeState]$state) {
+        $ids = [System.Collections.Generic.List[string]]::new()
+        foreach ($o in [App]::OffersFor($ctx, $state, 'Auto')) { if ($o.Quick) { $ids.Add($o.Id) } }
+        return $ids.ToArray()
+    }
+
+    static [int] Repair([Ctx]$ctx) {
+        if (-not [App]::RequireAdmin($ctx)) { $ctx.ResultMessage = 'This needs administrator rights.'; return [int][ExitCode]::Usage }
+        [Ui]::Head('Fix this PC')
+        $unknown = [System.Collections.Generic.List[string]]::new()
+        $ids = [RepairCatalog]::Parse($ctx.Fix, $unknown)
+        if ($unknown.Count -gt 0) {
+            [Ui]::Fail('Unknown repair(s): ' + ($unknown.ToArray() -join ', ') + '. Known: ' + ([RepairCatalog]::Ids() -join ', '))
+            $ctx.ResultMessage = 'Unknown repair: ' + ($unknown.ToArray() -join ', ') + '.'
+            return [int][ExitCode]::Usage
+        }
+        if ($ids.Length -eq 0) {
+            [Ui]::Fail('Nothing to fix was chosen. Use -Fix with one or more of: ' + ([RepairCatalog]::Ids() -join ', '))
+            $ctx.ResultMessage = 'Nothing to fix was chosen.'
+            return [int][ExitCode]::Usage
+        }
+        $list = [System.Collections.Generic.List[RepairInfo]]::new()
+        foreach ($id in $ids) { $list.Add([RepairCatalog]::Find($id)) }
+        foreach ($l in [RepairCatalog]::Describe($list.ToArray())) { if ($l) { [Ui]::Info($l) } }
+        if (-not [Ui]::Confirm('Start these repairs?', $ctx.Yes, $ctx.Interactive)) {
+            $ctx.ResultMessage = 'Nothing was changed.'
+            return [int][ExitCode]::Cancelled
+        }
+        $outs = ([Repairer]::new($ctx)).Run($ids)
+        $state = [OfficeState]::new($ctx)
+        $state.Refresh()
+        $health = [Diagnoser]::Health($state, $ctx.Report)
+        [EventBus]::Emit('health', @{ office = $health; blockers = 0 })
+        $good = 0
+        $bad = 0
+        $restart = $false
+        foreach ($o in $outs) {
+            if ($o.Good()) { $good++ } elseif ($o.State -ne 'skipped') { $bad++ }
+            if ($o.Restart) { $restart = $true }
+        }
+        [App]::WriteRepairReport($ctx, $outs, $health)
+        $next = ''
+        if ($health -ne 'healthy') { $next = 'Auto' }
+        if ($restart -and -not $ctx.DryRun) {
+            # after the restart the window says what comes next: Fix Office for me, or a new check to see it is fixed
+            $after = $next
+            if ($after.Length -eq 0) { $after = 'Diagnose' }
+            [ResumeNote]::Write($ctx.WorkDir, $after, 'repairs')
+        }
+        $msg = ''
+        if ($ctx.DryRun) { $msg = 'Preview finished. Nothing was changed.' }
+        elseif ($bad -eq 0) { $msg = 'All done: ' + [string]$good + ' repair(s) finished.' }
+        else { $msg = [string]$good + ' repair(s) worked, ' + [string]$bad + ' did not (see below).' }
+        if ($restart -and -not $ctx.DryRun) { $msg = $msg + ' Restart Windows to finish.' }
+        if ($next -eq 'Auto' -and -not $ctx.DryRun) {
+            if ($restart) { $msg = $msg + ' After the restart, open OfficeRescue again and choose "Fix Office for me".' }
+            else { $msg = $msg + ' Next: "Fix Office for me".' }
+        }
+        $ctx.ResultMessage = $msg
+        if ($bad -gt 0) { return [int][ExitCode]::Failed }
+        if ($restart -and -not $ctx.DryRun) { return [int][ExitCode]::RestartNeeded }
         return [int][ExitCode]::Success
+    }
+
+    # A short text file next to the other reports: what was repaired, and where the copies are.
+    static [void] WriteRepairReport([Ctx]$ctx, [RepairOutcome[]]$outs, [string]$health) {
+        if ([string]::IsNullOrEmpty($ctx.OutDir)) { return }
+        try {
+            $sb = [System.Text.StringBuilder]::new()
+            [void]$sb.AppendLine('OfficeRescue repair report  v' + $ctx.Version)
+            [void]$sb.AppendLine('generated: ' + [Fmt]::Iso([datetime]::Now))
+            [void]$sb.AppendLine('All identity data (user, host, SID, e-mail, IP, MAC, keys) is redacted. Review before sharing.')
+            [void]$sb.AppendLine('')
+            foreach ($o in $outs) {
+                [void]$sb.AppendLine('[' + $o.State.ToUpperInvariant() + '] ' + $o.Id + '  ' + $o.Title)
+                [void]$sb.AppendLine('       ' + $ctx.Redactor.RedactText($o.Message))
+            }
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('Office on this PC afterwards: ' + $health)
+            if ($ctx.Log.Path) { [void]$sb.AppendLine('Log: ' + $ctx.Redactor.RedactText($ctx.Log.Path)) }
+            $path = [EnvUtil]::Join($ctx.OutDir, 'OfficeRescue-repairs-' + $ctx.Stamp + '.txt')
+            [System.IO.File]::WriteAllText($path, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+            [Ui]::Ok('Repair report saved: ' + $path)
+            [EventBus]::Emit('report', @{ txt = $path; json = '' })
+        }
+        catch { [Ui]::Warn('Could not write the repair report: ' + $_.Exception.Message) }
     }
 
     static [void] DiagnoseAfterFailure([Ctx]$ctx, [string]$what) {
@@ -330,20 +479,46 @@ class App {
         [Ui]::Head('Verify: is Office really installed?')
         [EventBus]::Phase('verify', 'start', 'Checking the installed apps')
         $state = [OfficeState]::new($ctx)
+        # "Check and repair my Office" on its own: the services and Office checks decide which repairs to offer
+        $standalone = ($ctx.Mode -eq 'Verify')
+        if ($standalone) {
+            [App]::NewReport($ctx)
+            ([ServicesCheck]::new($ctx)).Execute()
+            ([OfficeCheck]::new($ctx, $state)).Execute()
+        }
         $v = [Verifier]::new($ctx, $state)
         $res = $v.Run($plan)
         foreach ($l in $res.Lines) { [Ui]::Ok($l) }
         foreach ($n in $res.Notes) { [Ui]::Info($n) }
         foreach ($p in $res.Problems) { [Ui]::Fail($p) }
+        $offers = [RepairInfo[]]@()
+        if ($standalone) {
+            [App]::PrintFindings($ctx.Report)
+            $offers = [App]::OffersFor($ctx, $state, 'Verify')
+            if (-not $res.Ok) {
+                foreach ($o in $offers) {
+                    if ($o.Id -eq 'OFFICEQUICK') { $o.Ticked = $true; $o.Reason = 'Office problems found: ' + ($res.Problems -join ' ') }
+                }
+            }
+            [App]::PublishOffers($ctx, $offers)
+            [EventBus]::Emit('health', @{ office = [Diagnoser]::Health($state, $ctx.Report); blockers = 0 })
+        }
         if ($res.Ok) {
             [Ui]::Ok('Everything expected is installed.')
             [Ui]::Info('Open Excel and activate under File > Account. This tool never activates anything.')
             [EventBus]::Phase('verify', 'ok', 'Everything expected is installed')
-            $ctx.ResultMessage = 'Office is installed. Open Word or Excel and sign in (or enter your licence) to activate it.'
+            if ($standalone) { $ctx.ResultMessage = 'Everything you chose is installed. If an Office app still crashes or will not open, tick a repair below and press "Fix the ticked problems".' }
+            else { $ctx.ResultMessage = 'Office is installed. Open Word or Excel and sign in (or enter your licence) to activate it.' }
             return [int][ExitCode]::Success
         }
         [EventBus]::Phase('verify', 'fail', 'Something is missing')
-        $ctx.ResultMessage = 'The install finished but this is missing: ' + ($res.Problems -join ' ')
+        if ($standalone) {
+            $quick = $false
+            foreach ($o in $offers) { if ($o.Id -eq 'OFFICEQUICK') { $quick = $true } }
+            if ($quick) { $ctx.ResultMessage = 'Something is wrong with Office: ' + ($res.Problems -join ' ') + ' Microsoft''s Quick Repair usually puts it right: it is ticked below.' }
+            else { $ctx.ResultMessage = 'Something is wrong with Office: ' + ($res.Problems -join ' ') + ' Office''s own repair tool is not there, so choose "Fix Office for me".' }
+        }
+        else { $ctx.ResultMessage = 'The install finished but this is missing: ' + ($res.Problems -join ' ') }
         return [int][ExitCode]::Failed
     }
 
@@ -400,14 +575,30 @@ class App {
         [Ui]::Step('Preflight checks')
         [EventBus]::Phase('preflight', 'start', 'Checking this PC before changing anything')
         $diag.Run($true)
+        # small, harmless problems (a service switched off, the clock, a dead proxy) are fixed on the way
+        $quick = [App]::QuickFixIds($ctx, $state)
+        if ($quick.Length -gt 0) {
+            if ($ctx.DryRun) { [Ui]::Info('[dry-run] would fix first: ' + ($quick -join ', ')) }
+            else {
+                [Ui]::Step('Fixing small problems first')
+                [EventBus]::Phase('preflight', 'note', 'Fixing small problems first')
+                [void]([Repairer]::new($ctx)).Run($quick)
+                [App]::NewReport($ctx)
+                [EventBus]::Phase('preflight', 'note', 'Checking this PC again')
+                $diag.Run($true)
+            }
+        }
         [App]::PrintFindings($ctx.Report)
         $blockers = @($ctx.Report.Blockers())
         if ($blockers.Count -gt 0 -and (-not $ctx.Force)) {
             $hyps = $diag.Hypotheses()
-            $next = $diag.Recommend($hyps)
+            $offers = [App]::OffersFor($ctx, $state, 'Auto')
+            $next = $diag.Recommend($hyps, $offers.Length)
             [Ui]::Line('', '')
             [Ui]::Fail('Stopping before any change: ' + [string]$blockers.Count + ' blocking problem(s) found (add -Force to try anyway).')
             [Ui]::Info($next)
+            [App]::PublishOffers($ctx, $offers)
+            [EventBus]::Emit('health', @{ office = $diag.OfficeHealth(); blockers = [int]$blockers.Count })
             $paths = [App]::WriteReports($ctx, $hyps, $next)
             if ($paths.Length -ge 2) { [Ui]::Info('Preflight report: ' + $paths[0]) }
             [EventBus]::Phase('preflight', 'fail', ([string]$blockers.Count + ' problem(s) block the install'))
@@ -456,11 +647,11 @@ class App {
             $agg = 'off'
             if ($ctx.Aggressive) { $agg = 'ON' }
             [Ui]::Head('OfficeRescue ' + $ctx.Version + ' - main menu')
-            [Ui]::Line('  [1] Diagnose          safe, read-only health report (start here)', 'White')
+            [Ui]::Line('  [1] Check and fix     health report, then fix what it can (start here)', 'White')
             [Ui]::Line('  [2] Auto              clean old Office, install, verify', 'White')
             [Ui]::Line('  [3] Clean             remove Office the official way', 'White')
             [Ui]::Line('  [4] Install           install Word, Excel and PowerPoint only', 'White')
-            [Ui]::Line('  [5] Verify            check that the apps are installed', 'White')
+            [Ui]::Line('  [5] Check my Office   check the apps and offer Office''s own repair', 'White')
             [Ui]::Line('  [6] Scan a template   which Office version does an Excel file need?', 'White')
             [Ui]::Line('  [7] Self-test         check the tool itself (changes nothing)', 'White')
             [Ui]::Line('  [D] Dry run: ' + $dry + '     [A] Aggressive cleanup: ' + $agg + '     [0] Quit', 'Gray')
@@ -498,6 +689,11 @@ class App {
             'Install' { [EventBus]::Plan([string[]]@('download|Download Office', 'install|Install Office', 'verify|Check the result')) }
             'Clean' { [EventBus]::Plan([string[]]@('clean|Remove old Office')) }
             'Diagnose' { [EventBus]::Plan([string[]]@('diagnose|Check this PC')) }
+            'Repair' {
+                $steps = [System.Collections.Generic.List[string]]::new()
+                foreach ($id in [RepairCatalog]::Parse($ctx.Fix, $null)) { $steps.Add('fix-' + $id.ToLowerInvariant() + '|' + ([RepairCatalog]::Find($id)).Title) }
+                if ($steps.Count -gt 0) { [EventBus]::Plan($steps.ToArray()) }
+            }
             'Verify' { [EventBus]::Plan([string[]]@('verify|Check the result')) }
             'ScanTemplate' { [EventBus]::Plan([string[]]@('scan|Read the Excel file')) }
         }
@@ -539,10 +735,10 @@ class App {
         $lock = $null
         if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun) -and $ctx.WorkProblem) {
             [Ui]::Fail($ctx.WorkProblem)
-            $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Only check this PC" and send the report.'
+            $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Check and fix this PC" and send the report.'
             return [int][ExitCode]::Failed
         }
-        if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
+        if ((@('Auto', 'Clean', 'Install', 'Repair') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
             $lock = [App]::TakeEngineLock()
             if ($null -eq $lock) {
                 [Ui]::Fail('Another OfficeRescue run is already working on this PC. Wait for it to finish (or close its window), then try again.')
@@ -556,6 +752,7 @@ class App {
                 'GuiCheck' { $code = ([GuiCheck]::new($ctx)).Run() }
                 'Menu' { $code = [App]::Menu($ctx) }
                 'Diagnose' { $code = [App]::Diagnose($ctx, '') }
+                'Repair' { $code = [App]::Repair($ctx) }
                 'Clean' { $code = [App]::Clean($ctx) }
                 'Install' { $code = [App]::Install($ctx) }
                 'Auto' { $code = [App]::Auto($ctx) }
@@ -703,6 +900,7 @@ try {
         $main.Apps = $Apps
         $main.AddOns = $AddOns
         $main.TemplatePath = $TemplatePath
+        $main.Fix = $Fix
         $main.StallMinutes = $StallMinutes
         $main.MaxAttempts = $MaxAttempts
         $main.Demo = $Demo

@@ -24,11 +24,20 @@ class WpfView : GuiView {
     [string] $LastFault = ''
     [datetime] $LastFaultAt = [datetime]::MinValue
     [OwnedOffice] $Owned = $null
+    # the tick boxes of the "can fix" list, by repair id, and the run they were drawn for
+    [hashtable] $FixBoxes
+    [object] $OffersModel = $null
+    [int] $OffersCount = -1
+    # the note left before a restart ("next: Fix Office for me"), read once when the window opens
+    [bool] $ResumeChecked = $false
+    [string] $ResumeAction = ''
+    [string] $BackStyle = 'BtnPrimary'
 
     WpfView([Ctx]$ctx) {
         $this.Ctx = $ctx
         $this.N = @{}
         $this.AppBoxes = @{}
+        $this.FixBoxes = @{}
     }
 
     [object] El([string]$name) { return $this.N[$name] }
@@ -201,6 +210,7 @@ class WpfView : GuiView {
         [void]$demo.Items.Add($this.MenuEntry('Security program blocks the download', 'demo:Quiet'))
         [void]$demo.Items.Add($this.MenuEntry('The disk has errors', 'demo:DiskErrors'))
         [void]$demo.Items.Add($this.MenuEntry('A blocking problem is found before anything changes', 'demo:Locked'))
+        [void]$demo.Items.Add($this.MenuEntry('OfficeRescue repairs the PC (about 1 minute)', 'demo:Fixes'))
         $this.DemoMenu = $demo
     }
 
@@ -247,7 +257,11 @@ class WpfView : GuiView {
         $this.Hook('RestartBtn', 'click', 'OnRestart')
         $this.Hook('AgainBtn', 'click', 'OnAgain')
         $this.Hook('ForceBtn', 'click', 'OnForce')
+        $this.Hook('NextBtn', 'click', 'OnNext')
         $this.Hook('BackBtn', 'click', 'OnBack')
+        $this.Hook('FixBtn', 'click', 'OnFix')
+        $this.Hook('ResumeBtn', 'click', 'OnResume')
+        $this.Hook('ResumeHide', 'click', 'OnResumeHide')
 
         $self2 = $this
         $closing = {
@@ -470,6 +484,7 @@ class WpfView : GuiView {
         if ($this.Ctl.Running()) { return }
         $o = [LaunchOptions]::new()
         $o.Action = 'Auto'
+        if ($name -eq 'Fixes') { $o.Action = 'Repair' }
         $o.Demo = $name
         [void]$this.Ctl.Launch($o, [datetime]::Now)
     }
@@ -523,7 +538,78 @@ class WpfView : GuiView {
 
     [void] OnStart() {
         $o = $this.ReadOptions()
-        [void]$this.Ctl.Launch($o, [datetime]::Now)
+        if ($this.Ctl.Launch($o, [datetime]::Now)) { $this.ForgetResume() }
+    }
+
+    # "Fix the ticked problems" on the result page of a check.
+    [void] OnFix() {
+        if ($this.Ctl.Running()) { return }
+        $ids = [System.Collections.Generic.List[string]]::new()
+        foreach ($r in $this.Ctl.Model.Offers) {
+            $cb = $this.FixBoxes[$r.Id]
+            if ($null -ne $cb -and $cb.IsChecked -eq $true) { $ids.Add($r.Id) }
+        }
+        if ($ids.Count -eq 0) {
+            $this.Notify('Nothing is ticked', 'Tick the problems you want OfficeRescue to fix, then press the button again.')
+            return
+        }
+        # a demo never repairs anything for real: it plays the scripted repair run instead
+        if ($this.Ctl.Model.Demo) { $this.StartDemo('Fixes'); return }
+        [void]$this.Ctl.LaunchFixes($ids.ToArray(), [datetime]::Now)
+    }
+
+    # "Next: ..." after a run: back to the start page with the next action chosen.
+    [void] OnNext() {
+        if ($this.Ctl.Running()) { return }
+        $next = $this.Ctl.Model.NextAction()
+        $this.ShowHome()
+        $this.Choose($next)
+    }
+
+    hidden [void] Choose([string]$action) {
+        $name = ''
+        switch ($action) {
+            'Auto' { $name = 'ActAuto' }
+            'Install' { $name = 'ActInstall' }
+            'Diagnose' { $name = 'ActDiagnose' }
+            'Verify' { $name = 'ActVerify' }
+        }
+        if ($name.Length -gt 0) { $this.N[$name].IsChecked = $true }
+        $this.SyncHome()
+    }
+
+    [void] OnResume() {
+        $a = $this.ResumeAction
+        $this.ForgetResume()
+        $this.Choose($a)
+    }
+
+    [void] OnResumeHide() { $this.ForgetResume() }
+
+    hidden [void] ForgetResume() {
+        $this.ResumeAction = ''
+        [ResumeNote]::Clear([string]$this.Ctx.WorkDir)
+        $this.Vis('ResumeBar', $false)
+    }
+
+    # The first time the start page shows: if OfficeRescue asked for a restart before, say what comes next.
+    hidden [void] ShowResume() {
+        if ($this.ResumeChecked) { return }
+        $this.ResumeChecked = $true
+        $note = [ResumeNote]::Read([string]$this.Ctx.WorkDir)
+        if ($null -eq $note) { return }
+        # the note waits until Windows has really restarted
+        if (-not [ResumeNote]::RestartedSince([datetime]$note.When)) { $this.ResumeChecked = $false; return }
+        $text = ''
+        switch ([string]$note.Action) {
+            'Auto' { $text = 'Welcome back. Windows has restarted. Next step: Fix Office for me.' }
+            'Install' { $text = 'Welcome back. Windows has restarted. Next step: Install Office.' }
+            'Diagnose' { $text = 'Welcome back. Windows has restarted. Next step: check this PC again to see that everything is fixed.' }
+        }
+        if ($text.Length -eq 0) { [ResumeNote]::Clear([string]$this.Ctx.WorkDir); return }
+        $this.ResumeAction = [string]$note.Action
+        $this.SetText('ResumeText', $text)
+        $this.Vis('ResumeBar', $true)
     }
 
     [void] OnStop() { $this.Ctl.Stop([datetime]::Now) }
@@ -580,7 +666,12 @@ class WpfView : GuiView {
     [void] OnRestart() {
         $q = 'Windows will restart 15 seconds after you press Yes. Save your work first.' + [Environment]::NewLine + 'To cancel after pressing Yes: press the Windows key and R, type  shutdown /a  and press Enter.'
         if (-not $this.Confirm('Restart Windows now?', $q, 'Restart', 'Not now')) { return }
-        try { [void][System.Diagnostics.Process]::Start('shutdown.exe', '/r /t 15 /c "OfficeRescue: restarting to finish the Office changes"') }
+        # when the window is opened again after the restart, it says what comes next
+        $m = $this.Ctl.Model
+        $next = $m.NextAction()
+        if ($next.Length -eq 0 -and (@('Diagnose', 'Repair') -contains $m.Action)) { $next = 'Diagnose' }
+        if ($next.Length -gt 0) { [ResumeNote]::Write([string]$this.Ctx.WorkDir, $next, $m.Title) }
+        try { [void][System.Diagnostics.Process]::Start('shutdown.exe', '/r /t 15 /c "OfficeRescue: restarting to finish the changes"') }
         catch { $this.Notify('Windows could not be restarted from here', 'Restart it yourself from the Start menu.') }
     }
 
@@ -626,6 +717,7 @@ class WpfView : GuiView {
         catch { }
         $this.UpdateTaskbar('None', 0.0)
         $this.SyncHome()
+        $this.ShowResume()
     }
 
     [void] ShowRun([RunModel]$m) {
@@ -642,6 +734,11 @@ class WpfView : GuiView {
         $this.N['StepsPanel'].Children.Clear()
         $this.N['CausesPanel'].Children.Clear()
         $this.N['FindingsPanel'].Children.Clear()
+        $this.N['FixList'].Children.Clear()
+        $this.FixBoxes = @{}
+        $this.OffersModel = $null
+        $this.OffersCount = -1
+        $this.Vis('FixCard', $false)
         $this.Vis('PlanCard', $false)
         $this.N['LogExpander'].IsExpanded = $false
         $this.N['CopyBtn'].Content = 'Copy summary'
@@ -657,6 +754,8 @@ class WpfView : GuiView {
         if ($m.DirtyCauses) { $this.RenderCauses($m); $m.DirtyCauses = $false }
         if ($m.DirtyFindings) { $this.RenderFindings($m); $m.DirtyFindings = $false }
         if ($m.DirtyLog) { $this.RenderLog($m); $m.DirtyLog = $false }
+        $this.RenderOffers($m)
+        $m.DirtyOffers = $false
         $m.DirtyHeader = $false
         $this.RenderPlan($m)
         $this.RenderButtons($m)
@@ -782,7 +881,8 @@ class WpfView : GuiView {
         }
         elseif ($m.ProgressText.Length -gt 0) {
             $now1 = $m.ProgressText
-            if ($m.ProgressTotal -gt 0) { $now1 = $now1 + '  (' + [string][int]$m.ProgressDone + ' of ' + [string][int]$m.ProgressTotal + ')' }
+            # a total of 100 is a percentage, and the text already says it
+            if ($m.ProgressTotal -gt 0 -and $m.ProgressTotal -ne 100) { $now1 = $now1 + '  (' + [string][int]$m.ProgressDone + ' of ' + [string][int]$m.ProgressTotal + ')' }
         }
         elseif ($m.PhaseTitle.Length -gt 0) { $now1 = $m.PhaseTitle }
         else { $now1 = 'Starting up...' }
@@ -871,7 +971,85 @@ class WpfView : GuiView {
         $this.CauseCount = $m.Causes.Count
     }
 
+    # The "can fix" list: shown when a check or a run has ended and the engine offered repairs.
+    hidden [void] RenderOffers([RunModel]$m) {
+        $show = ($m.Finished -and $m.Offers.Count -gt 0 -and $m.Action -ne 'Repair')
+        if (-not $show) { $this.Vis('FixCard', $false); return }
+        if ([object]::ReferenceEquals($this.OffersModel, $m) -and $this.OffersCount -eq $m.Offers.Count -and -not $m.DirtyOffers) { return }
+        $this.OffersModel = $m
+        $this.OffersCount = $m.Offers.Count
+        $list = $this.N['FixList']
+        $list.Children.Clear()
+        $this.FixBoxes = @{}
+        foreach ($r in $m.Offers) {
+            $cb = [WpfKit]::Parse([GuiXaml]::FixRow())
+            $texts = $cb.Content.Children
+            $texts[0].Text = $r.Title
+            $texts[1].Text = $r.What
+            $meta = [System.Collections.Generic.List[string]]::new()
+            if ($r.Reason) { $meta.Add('For: ' + $r.Reason + '.') }
+            $meta.Add('Takes ' + $r.Time + '.')
+            if ($r.Restart) { $meta.Add('May need a restart.') }
+            if ($r.Internet) { $meta.Add('Needs the internet.') }
+            if ($r.Caution) { $meta.Add($r.Caution) }
+            $texts[2].Text = ($meta.ToArray() -join ' ')
+            $cb.IsChecked = $r.Ticked
+            $self = $this
+            $h = { param($sender, $e) try { $self.UpdateFixNote() } catch { $self.Fault($_.Exception.Message) } }.GetNewClosure()
+            $cb.Add_Checked($h)
+            $cb.Add_Unchecked($h)
+            $this.FixBoxes[$r.Id] = $cb
+            [void]$list.Children.Add($cb)
+        }
+        $this.SetText('FixIntro', 'Tick what you want fixed. Nothing changes until you press the button below.')
+        if ($m.Demo) { $this.SetText('FixIntro', 'This is a demo: pressing the button plays a scripted repair. Nothing on this PC is changed.') }
+        $this.Vis('FixCard', $true)
+        $this.UpdateFixNote()
+    }
+
+    [void] UpdateFixNote() {
+        $m = $this.Ctl.Model
+        $minutes = 0
+        $count = 0
+        $restart = $false
+        foreach ($r in $m.Offers) {
+            $cb = $this.FixBoxes[$r.Id]
+            if ($null -eq $cb -or $cb.IsChecked -ne $true) { continue }
+            $count++
+            $minutes += $r.Minutes
+            if ($r.Restart) { $restart = $true }
+        }
+        $t = 'Nothing is ticked yet.'
+        if ($count -gt 0) {
+            $t = [string]$count + ' ticked: '
+            if ($minutes -le 2) { $t = $t + 'about a minute.' } else { $t = $t + 'up to about ' + [string]$minutes + ' minutes.' }
+            if ($restart) { $t = $t + ' Windows may need a restart at the end (OfficeRescue asks first).' }
+        }
+        $this.SetText('FixNote', $t)
+        $this.N['FixBtn'].IsEnabled = ($count -gt 0)
+    }
+
+    # What each repair did, after a repair run.
+    hidden [void] RenderFixes([RunModel]$m) {
+        $panel = $this.N['FindingsPanel']
+        $panel.Children.Clear()
+        if ($m.Fixes.Count -eq 0) { return }
+        $head = New-Object System.Windows.Controls.TextBlock
+        $head.Text = 'What was done'
+        $head.Style = $this.Win.FindResource('H2')
+        [void]$panel.Children.Add($head)
+        foreach ($x in $m.Fixes) {
+            $card = [WpfKit]::Parse([GuiXaml]::FindingCard($x.Tone()))
+            $kids = $card.Child.Children
+            $kids[0].Text = $x.Label() + ': ' + $x.Title
+            if ($x.Message.Length -gt 0) { $kids[1].Text = $x.Message } else { $kids[1].Visibility = 'Collapsed' }
+            if ($x.Restart -and $x.State -ne 'skipped') { $kids[2].Text = 'Restart Windows to finish this one.' } else { $kids[2].Visibility = 'Collapsed' }
+            [void]$panel.Children.Add($card)
+        }
+    }
+
     hidden [void] RenderFindings([RunModel]$m) {
+        if ($m.Action -eq 'Repair') { $this.RenderFixes($m); return }
         $panel = $this.N['FindingsPanel']
         $panel.Children.Clear()
         if ($m.Findings.Count -eq 0 -and (-not $m.HasCounts)) { return }
@@ -948,10 +1126,25 @@ class WpfView : GuiView {
         $this.Vis('ReportBtn', ($fin -and $hasReport))
         $this.Vis('FolderBtn', ($fin -and ($hasReport -or $m.OutDir.Length -gt 0)))
         $this.Vis('CopyBtn', $fin)
-        $this.Vis('RestartBtn', ($fin -and ($m.Restart -or $m.CauseNeedsRestart())))
-        $again = ($fin -and ($m.Outcome -ne 'ok') -and ($m.Outcome -ne 'restart') -and (-not $m.CauseForbidsRetry()))
+        $this.Vis('RestartBtn', ($fin -and $m.NeedsRestart() -and -not $m.Demo))
+        $again = ($fin -and ($m.Outcome -ne 'ok') -and ($m.Outcome -ne 'restart') -and (-not $m.CauseForbidsRetry()) -and $m.Action -ne 'Repair')
         $this.Vis('AgainBtn', $again)
         $this.Vis('ForceBtn', ($fin -and $m.Outcome -eq 'failed' -and $m.HasBlockingFinding()))
+        $next = $m.NextAction()
+        # while Windows must restart, the restart is the next step; the window says what follows when it opens again
+        $nextOn = ($fin -and $next.Length -gt 0 -and -not $m.NeedsRestart())
+        $this.Vis('NextBtn', $nextOn)
+        if ($nextOn) {
+            $label = 'Next: Fix Office for me'
+            if ($next -eq 'Install') { $label = 'Next: Install Office' }
+            if ($this.N['NextBtn'].Content -ne $label) { $this.N['NextBtn'].Content = $label }
+        }
+        $style = 'BtnPrimary'
+        if ($nextOn) { $style = 'BtnGhost' }
+        if ($style -ne $this.BackStyle) {
+            $this.BackStyle = $style
+            $this.N['BackBtn'].Style = $this.Win.FindResource($style)
+        }
         $this.Vis('BackBtn', $fin)
     }
 

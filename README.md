@@ -4,7 +4,7 @@
 [![installer](https://github.com/pyzain/OfficeRescue/actions/workflows/installer.yml/badge.svg)](https://github.com/pyzain/OfficeRescue/actions/workflows/installer.yml)
 [![latest release](https://img.shields.io/github/v/release/pyzain/OfficeRescue?label=download)](https://github.com/pyzain/OfficeRescue/releases/latest)
 
-OfficeRescue fixes Microsoft Office installs that will not finish. It checks the PC, removes the broken Office the official way, installs a fresh copy, and shows at every moment whether anything is really happening. When something is wrong it names the cause instead of saying "try again later".
+OfficeRescue fixes Microsoft Office installs that will not finish. It checks the PC and repairs what stands in the way, removes the broken Office the official way, installs a fresh copy, and shows at every moment whether anything is really happening. When something is wrong it names the cause instead of saying "try again later", and fixes it for you when it can.
 
 <p align="center">
   <a href="https://github.com/pyzain/OfficeRescue/releases/latest/download/OfficeRescue-Setup.exe"><img alt="Download OfficeRescue for Windows" src="https://img.shields.io/badge/Download-OfficeRescue--Setup.exe-0E5A6E?style=for-the-badge&logo=windows&logoColor=white"></a>
@@ -21,15 +21,15 @@ OfficeRescue fixes Microsoft Office installs that will not finish. It checks the
 </p>
 <p align="center"><sub>The start page, a run in progress, a finished run, and a failed run with its cause named. The runs are the built-in demo, so nothing was changed on the PC.</sub></p>
 
-> **Status, v2.0.2.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The installer was installed on a real PC, updated in place from 2.0.0 to 2.0.1, and opens OfficeRescue from its last page. The window passes its automated checks on Windows 11, and the demo runs play through it. A full removal and install through the window has not yet been done on a test PC. See [Tested so far](#tested-so-far).
+> **Status, v2.1.0.** The engine (checks, clean-up, download, install) was used on a real PC whose Office installer kept failing, and it finished the job. The installer was installed on a real PC and updates in place. The window passes its automated checks on Windows 11, and the demo runs play through it. The repairs that are new in 2.1 are covered by the self-test and the scripted demo, but have not yet been run on a broken PC. See [Tested so far](#tested-so-far).
 
 ## Install in 3 steps
 
 1. **Download** `OfficeRescue-Setup.exe` with the **Download** button at the top of this page. If your browser asks whether to keep the file, choose **Keep**.
 2. **Open it.** If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway** (see [why](#why-does-windows-warn-about-the-installer)).
-3. **Follow the pages.** They are short and explain each step. At the end OfficeRescue opens. If Windows asks *"Do you want to allow this app to make changes?"*, click **Yes**, then press the big button at the bottom right of the window. It says **Fix Office**.
+3. **Follow the pages.** They are short and explain each step. At the end OfficeRescue opens. If Windows asks *"Do you want to allow this app to make changes?"*, click **Yes**, then press the big button at the bottom right of the window. It says **Check this PC**: OfficeRescue looks for problems first and offers to fix them. Then choose **Step 2: Fix Office for me**.
 
-The installer puts OfficeRescue in the Start menu, and on the desktop unless you untick the box on the **Extra options** page. Windows does not let an installer pin a program to the taskbar, so that page says how to do it yourself: open OfficeRescue, right-click its taskbar icon and choose **Pin to taskbar**. To remove it, open **Settings > Apps**, find **OfficeRescue** in the list and click **Uninstall**. The installer never changes Office; that only happens when you press **Fix Office** and confirm.
+The installer puts OfficeRescue in the Start menu, and on the desktop unless you untick the box on the **Extra options** page. Windows does not let an installer pin a program to the taskbar, so that page says how to do it yourself: open OfficeRescue, right-click its taskbar icon and choose **Pin to taskbar** (or right-click OfficeRescue in the Start menu). To remove it, open **Settings > Apps**, find **OfficeRescue** in the list and click **Uninstall**. The installer never changes Office; that only happens when you press **Fix Office** and confirm.
 
 ### Updating
 
@@ -53,7 +53,8 @@ Office setup freezes at 10 %, fails with errors such as `30015-2016 (32)`, says 
 
 - **It always shows whether work is going on.** A moving trace and one word (LIVE, WORKING, WAITING, NO SIGN, STUCK) come from measured signals: bytes written to disk, activity of the setup processes, CPU use and log files. If the engine itself goes silent, the window says so too.
 - **It names the real cause.** The usual suspects are security software that locks the installer's files, a damaged disk, a pending restart, a full drive, a proxy or a wrong clock. Each cause comes with the evidence and what to do, and with a note when running the tool again would not help.
-- **It says what to do next.** Including whether Windows has to restart first.
+- **It fixes what it finds.** A switched-off service, a wrong clock, a full disk, damaged Windows files, a broken disk structure, a dead proxy, a damaged Office: after a check you tick what to fix and OfficeRescue does it with Windows' own tools, keeping a copy of every setting it changes.
+- **It says what to do next.** Including whether Windows has to restart first, with a button for the next step.
 - **It never activates, cracks or licenses Office.** You activate Office afterwards with your own licence.
 - **Everything the window does is also a command-line mode**, so it can be scripted.
 
@@ -68,14 +69,15 @@ Office setup freezes at 10 %, fails with errors such as `30015-2016 (32)`, says 
 
 | | |
 | --- | --- |
-| Actions | Fix Office for me (check, remove, install, verify), Only check this PC, Remove Office, Install Office, Check my Office |
+| Actions | Check and fix this PC, Fix Office for me (check, fix small problems, remove, install, verify), Check and repair my Office, Install Office, Remove Office |
+| Repairs | 17 repairs with Windows' own tools (services, clock, DNS, proxy, hosts file, TLS 1.2, policies, page file, disk space, WMI, chkdsk, DISM and sfc, Office Quick and Online Repair), listed in [docs/WHAT-IT-CHECKS.md](docs/WHAT-IT-CHECKS.md#what-officerescue-can-fix) |
 | Products | Microsoft 365 (Family/Personal, Business, Enterprise, EEA variants without Teams), Office 2024 and 2021 (retail, single apps, LTSC), Office 2019. Any other Office Deployment Tool product id works with `-Product` |
 | Apps | Word, Excel, PowerPoint, Outlook (classic), OneNote, Access, Publisher, OneDrive, Teams, Skype for Business, plus Visio and Project as extras |
 | Checks | 15 read-only checks with more than 100 possible findings, listed in [docs/WHAT-IT-CHECKS.md](docs/WHAT-IT-CHECKS.md) |
 | Live view | Heartbeat trace, status word, time so far, data written, speed, time since the last sign of life, and a plain hint of how long this step usually takes |
 | Safety | Restore point first, Microsoft's signature checked on every downloaded tool, registry keys exported before removal, deletions limited to an allow-list, reports with names, addresses and keys removed |
 | Excel check | Reads an `.xlsx` and reports the lowest Office version that supports its formulas |
-| Demo | Four scripted runs (everything works, a security program blocks the download, the disk has errors, a blocker is found) that change nothing, so the window can be shown without breaking a PC |
+| Demo | Five scripted runs (everything works, a security program blocks the download, the disk has errors, a blocker is found, the PC is repaired) that change nothing, so the window can be shown without breaking a PC |
 
 ## Without installing: run it from the ZIP
 
@@ -88,11 +90,13 @@ Windows asks for permission once (the administrator prompt) and opens the Office
 
 ## Using the window
 
-1. Choose what to do. For a broken install, leave **Fix Office for me** selected.
-2. Choose the product and the apps. **Choose for me** installs the Office this PC already has (or had, before OfficeRescue removed it), so a licence you bought once keeps working; on a PC without Office it means Microsoft 365. Word, Excel and PowerPoint are preselected.
+1. Choose what to do. Start with **Step 1: Check and fix this PC** (it is selected). It changes nothing by itself: at the end it lists what OfficeRescue can fix. Tick what you want and press **Fix the ticked problems**. When a restart is needed, the window says so, and says what comes next the next time it opens.
+2. Then choose **Step 2: Fix Office for me** (the **Next** button on the result page does that for you), and choose the product and the apps. **Choose for me** installs the Office this PC already has (or had, before OfficeRescue removed it), so a licence you bought once keeps working; on a PC without Office it means Microsoft 365. Word, Excel and PowerPoint are preselected.
 3. Press the big button at the bottom right of the window. It is named after your choice, for example **Fix Office**. The window explains what will happen and asks once before it changes anything. That question also names the Office programs that are open (they are closed, so save your work first), says when Visio or Project would be removed too, and warns when you are about to replace an Office you bought once with a subscription.
 4. Watch the run page. The banner at the top tells you in one word whether work is going on, and the steps on the left show where it is.
-5. At the end the window says what happened and what to do next. If the install fails, the cause is shown in red with the fix.
+5. At the end the window says what happened and what to do next. If the install fails, the cause is shown in red with the fix, and the "can fix" list shows what OfficeRescue can repair.
+
+For an Office that is installed but crashes or will not open, choose **Check and repair my Office**: it offers Microsoft's own Quick Repair and Online Repair.
 
 | Banner | Meaning |
 | --- | --- |
@@ -111,8 +115,11 @@ The **Tools** button creates a desktop shortcut, checks which Office version an 
 # window
 .\OfficeRescue.ps1
 
-# read-only health check, writes a redacted report
+# read-only health check, writes a redacted report and lists what OfficeRescue can fix
 .\OfficeRescue.ps1 -Mode Diagnose
+
+# fix what the check listed (ids from the report)
+.\OfficeRescue.ps1 -Mode Repair -Fix SPACE,WINHEALTH
 
 # check, remove, install, verify (without -Product: the Office this PC has, otherwise Microsoft 365)
 .\OfficeRescue.ps1 -Mode Auto -Product M365-Home -Apps Word,Excel,PowerPoint,Outlook
@@ -169,7 +176,7 @@ powershell -NoProfile -File build\Build-OfficeRescue.ps1
 powershell -NoProfile -File tests\Test-OfficeRescue.ps1
 ```
 
-`Test-OfficeRescue.ps1` runs the self-test (`-Mode SelfTest`, about 400 checks that change nothing on the PC) and the window check (`-Mode GuiCheck`, which builds the window without showing it, plays the demo runs through it and saves a picture of each page). The Python tools in `tools/` are optional: `lint.py` (needs `pip install tree-sitter tree-sitter-powershell`), `xaml_check.py`, `make_icon.py` (needs Pillow and librsvg) and `make_check_list.py`.
+`Test-OfficeRescue.ps1` runs the self-test (`-Mode SelfTest`, about 600 checks that change nothing on the PC) and the window check (`-Mode GuiCheck`, which builds the window without showing it, plays the demo runs through it and saves a picture of each page). The Python tools in `tools/` are optional: `lint.py` (needs `pip install tree-sitter tree-sitter-powershell`), `xaml_check.py`, `make_icon.py` (needs Pillow and librsvg) and `make_check_list.py`.
 
 To build the installer on Windows, open PowerShell in the repository and run:
 
@@ -190,7 +197,8 @@ Two GitHub Actions workflows in `.github/workflows` do the same without a person
 - **The window, on Windows 11 (build 26100) with Windows PowerShell 5.1, as administrator:** the self-test passed with 390 checks (before the installer was added) and the window check with 57. The window opens, the four demo runs and the stop button play through it, and the pictures above come from that run.
 - **The installer, on a real PC:** version 2.0.0 installed and opened from the Start menu with the permission prompt, as intended. Its "Open OfficeRescue now" box on the last page failed with *CreateProcess failed; code 740* (Setup started the program without administrator rights). Version 2.0.1 fixed that: run over the installed 2.0.0 without uninstalling it, it updated the copy in place and opened OfficeRescue from its last page.
 - **The installer, in development:** the installer pages, install, update (from the published 2.0.0 over to 2.0.1, with a damaged copy, a lost list entry, a custom folder and a read-only script), repair, uninstall and the "close OfficeRescue first" check were run under Wine on Linux, and the launcher's loading screen, failure messages and one-copy rule were run under Mono. The Windows build and the same steps on a real Windows machine are what the **installer** workflow does; its badge above shows whether the latest run passed. Not yet verified: how SmartScreen and antivirus programs treat a brand-new unsigned file, and Windows 10.
-- **Not yet verified:** a real removal and install through the window on a test PC (the engine itself was field-tested once, see above), the window on Windows 10, the desktop shortcut, "Restart as administrator", the taskbar progress, and Arm PCs. If something fails, please open an issue and attach the text from `-Mode GuiCheck` (`gui-check.txt`).
+- **Version 2.1, automated:** 630 self-test checks on Linux with PowerShell 7, including the repair catalog (which finding offers which repair), the parsers for DISM, sfc, chkdsk and winmgmt output, the disk clean-up on a real folder tree (old files only, never through a link), the hosts-file edit, the advice for a healthy, damaged or missing Office, and the scripted repair run through the engine-to-window pipeline. The taskbar code compiles; whether the taskbar shows OfficeRescue's own icon can only be seen on a real Windows PC.
+- **Not yet verified:** the 2.1 repairs on a broken PC, a real removal and install through the window on a test PC (the engine itself was field-tested once, see above), the window on Windows 10, the desktop shortcut, "Restart as administrator", the taskbar progress, and Arm PCs. If something fails, please open an issue and attach the text from `-Mode GuiCheck` (`gui-check.txt`).
 
 ## Known limits
 
@@ -203,7 +211,7 @@ Two GitHub Actions workflows in `.github/workflows` do the same without a person
 
 ## Security
 
-OfficeRescue runs as administrator, so it is careful about what it runs and where: only Microsoft-signed programs, started from a work folder that no other account can change, and nothing deleted outside a fixed list of Office folders. [SECURITY.md](SECURITY.md) explains the rules and how to report a problem privately.
+OfficeRescue runs as administrator, so it is careful about what it runs and where: only Microsoft-signed programs, started from a work folder that no other account can change, and nothing deleted outside a fixed list of Office folders. Repairs run only when ticked and confirmed, use Windows' own tools, and keep a copy of every setting they change. [SECURITY.md](SECURITY.md) explains the rules and how to report a problem privately.
 
 ## License
 

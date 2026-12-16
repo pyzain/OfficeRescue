@@ -151,8 +151,8 @@ Source: "{#StageDir}\art\splash.bmp"; Flags: dontcopy
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Comment: "Fix a stuck Microsoft Office install"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Comment: "Fix a stuck Microsoft Office install"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Comment: "Fix a stuck Microsoft Office install"; AppUserModelID: "pyzain.OfficeRescue"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Comment: "Fix a stuck Microsoft Office install"; AppUserModelID: "pyzain.OfficeRescue"; Tasks: desktopicon
 
 [InstallDelete]
 ; Unticking the desktop icon box on an update removes the icon an earlier version put there.

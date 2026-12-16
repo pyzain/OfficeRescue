@@ -166,10 +166,45 @@ class DemoEngine {
         [Ui]::Step('Preflight checks (demo)')
         $this.Nap(800)
         $this.Finding('SEC.AV.UNWANTED', 'Fail', 'Segurazo is installed and will most likely block the install', 'Segurazo is running and Windows does not list it as an antivirus. It protects itself from being stopped, even by an administrator.', 'Uninstall it with its own uninstaller (tick both boxes), restart Windows, then run OfficeRescue again.', $true)
+        $this.Finding('SVC.MSI.DISABLED', 'Critical', 'Windows Installer service is disabled', 'Office setup needs it.', 'Set the "Windows Installer" service start type to Manual.', $true)
         $this.Nap(500)
-        [EventBus]::Phase('preflight', 'fail', '1 problem blocks the install')
-        $this.Ctx.ResultMessage = 'Nothing was changed. 1 problem would stop the install: Segurazo is installed and will most likely block the install. Uninstall it with its own uninstaller (tick both boxes), restart Windows, then run OfficeRescue again.'
+        [EventBus]::Phase('preflight', 'fail', '2 problems block the install')
+        $found = [Finding]::new('SVC.MSI.DISABLED', 'Services', [Severity]::Critical, 'Windows Installer service is disabled', '', '', $true)
+        [RepairCatalog]::Publish($this.Ctx, [RepairCatalog]::Offers([object[]]@($found), '', 'Auto', $false, -1, -1))
+        [EventBus]::Emit('health', @{ office = 'none'; blockers = 2 })
+        $this.Ctx.ResultMessage = 'Nothing was changed. 2 problems would stop the install: Segurazo is installed and will most likely block the install, and the Windows Installer service is disabled. OfficeRescue can fix the second one for you; Segurazo must be uninstalled with its own uninstaller.'
         return [int][ExitCode]::Failed
+    }
+
+    # A repair run: what "Fix the ticked problems" looks like.
+    hidden [void] DemoFix([string]$id, [string]$state, [string]$message, [bool]$restart, [int]$steps) {
+        $info = [RepairCatalog]::Find($id)
+        $phase = 'fix-' + $id.ToLowerInvariant()
+        [EventBus]::Phase($phase, 'start', $info.Time)
+        [Ui]::Step($info.Title + ' (demo)')
+        for ($i = 1; $i -le $steps; $i++) {
+            if ($this.Ctx.Cancelled()) { throw [System.OperationCanceledException]::new('The demo was stopped.') }
+            $pct = [int](100 * $i / $steps)
+            [EventBus]::Emit('progress', @{ text = ($info.Title + ': ' + [string]$pct + '%'); done = $pct; total = 100 })
+            [Ui]::Progress($info.Title + ': ' + [string]$pct + '%')
+            $this.Nap(400)
+        }
+        [Ui]::EndProgress()
+        [EventBus]::Phase($phase, 'ok', $message)
+        [EventBus]::Emit('fixed', @{ id = $id; title = $info.Title; state = $state; message = $message; restart = $restart })
+        [Ui]::Ok($info.Title + ': ' + $message)
+    }
+
+    hidden [int] Fixes() {
+        $plan = [System.Collections.Generic.List[string]]::new()
+        foreach ($id in @('SERVICES', 'SPACE', 'WINHEALTH')) { $plan.Add('fix-' + $id.ToLowerInvariant() + '|' + ([RepairCatalog]::Find($id)).Title) }
+        [EventBus]::Plan($plan.ToArray())
+        $this.DemoFix('SERVICES', 'fixed', 'Turned back on: Windows Installer.', $false, 3)
+        $this.DemoFix('SPACE', 'fixed', 'Freed 3.4 GB. 41.2 GB is free on C: now.', $false, 8)
+        $this.DemoFix('WINHEALTH', 'fixed', 'Damaged Windows files were repaired. Restart Windows to finish.', $true, 30)
+        [EventBus]::Emit('health', @{ office = 'none'; blockers = 0 })
+        $this.Ctx.ResultMessage = 'All done: 3 repair(s) finished. Restart Windows to finish. (This was a demo: nothing on your PC was changed.)'
+        return [int][ExitCode]::RestartNeeded
     }
 
     [int] Run() {
@@ -181,6 +216,7 @@ class DemoEngine {
                 'Quiet' { $code = $this.Quiet() }
                 'DiskErrors' { $code = $this.DiskErrors() }
                 'Locked' { $code = $this.Locked() }
+                'Fixes' { $code = $this.Fixes() }
             }
         }
         catch [System.OperationCanceledException] {

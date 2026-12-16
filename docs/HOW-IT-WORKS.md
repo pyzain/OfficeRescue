@@ -35,12 +35,15 @@ Every line the engine prints that starts with `@@OR@@` is a JSON object. Text is
 | `plan` | phases: list of {id, title} | the steps this run will take |
 | `phase` | id, state (`start`, `ok`, `warn`, `fail`, `skip`, `note`), note | a step changed |
 | `log` | level, text | a line for the details box |
-| `progress` | text, done, total | counted work, for example "Checking 4 of 15" |
+| `progress` | text, done, total | counted work, for example "Checking 4 of 15", or a percentage (total 100) |
 | `summary` | product, productId, apps, edition, channel, language | what the run is about to do |
 | `finding` | id, severity, title, detail, fix, blocking | something the checks found |
 | `pulse` | label, state, text, why, elapsed, bytes, files, rate, io, idle, procs | liveness report, every few seconds while setup works |
 | `cause` | id, strength (1 to 3), title, detail, fix, noRetry, restart | a likely reason, ranked by evidence |
 | `counts` | critical, fail, warn, pass | totals of the checks |
+| `offer` | id, title, what, time, minutes, restart, internet, ticked, caution, reason | a repair OfficeRescue can make for what was found |
+| `fixed` | id, title, state, message, restart | what one repair did |
+| `health` | office (`healthy`, `broken`, `none`), blockers | the state of Office, which decides the next step |
 | `report` | txt, json | where the report was written |
 | `done` | code, ok, restart, message | the run ended |
 
@@ -77,6 +80,18 @@ When setup goes quiet, fails, or a check finds a blocker, the diagnoser scores h
 
 The top three go to the window as `cause` events. A cause can say that running the tool again would not help (`noRetry`, for a failing disk or a blocked installer) or that Windows must restart first (`restart`). The window then hides "Try again" and, where it fits, shows "Restart Windows now".
 
+## Fixing what was found (repairs)
+
+Every check ends with a list of repairs that answer its findings. The catalog (`src/63-engine-repair.ps1`) names, for each repair, the finding ids that ask for it, a plain description, how long it takes, and whether it needs a restart or the internet. The engine sends one `offer` event per repair; the window shows them as tick boxes, ticked when a real problem asks for them and unticked when they are optional (old temporary files, a full Recycle Bin, Office's repair on an Office that seems fine). The report lists them with the `-Mode Repair -Fix ...` command.
+
+`-Mode Repair` runs the chosen repairs in catalog order: quick settings first, then the slow Windows repairs, Office's own repair last, because it needs a healthy Windows underneath. Each repair is a step of its own and ends with a `fixed` event: fixed, nothing to fix, booked for the next restart, partly fixed, failed or not run. Long tools (DISM, sfc, chkdsk) are read while they run, so the window shows their percentage; they are never stopped half way, because that can damage Windows, so Stop ends the run after the repair that is running.
+
+How the results are read, in any Windows language where possible: chkdsk by its exit code (0 nothing found, 1 fixed while running, 2 or 3 needs the drive offline, which `fsutil dirty set` books for the next start); DISM by its exit code (0x800F081F and its relatives mean it could not get repair files); sfc by the `[SR]` lines it writes to `CBS.log` during the run (that log is always in English); Office's repair by its `LastScenarioResult` and the Office apps being there afterwards.
+
+**Fix Office for me** runs the quick, harmless repairs by itself (`Quick` in the catalog) when its preflight finds what they answer, then checks the PC again. Anything slow, anything that needs a restart, and anything that changes a policy is only ever offered.
+
+When a run ends with a restart, a small note in the work folder (`next-step.txt`) remembers the next step, and the window says it when it is opened again within three days.
+
 ## Safety rules the code keeps
 
 - Nothing is activated, cracked or licensed. Product keys are never read.
@@ -86,6 +101,7 @@ The top three go to the window as `cause` events. A cause can say that running t
 - Only one run that changes Office can be active at a time (a machine-wide mutex), and only one window per Windows session.
 - Reports are redacted before they are written: user and computer name, SIDs, e-mail addresses, IP and MAC addresses, network paths and key-shaped strings.
 - Windows is kept awake while setup runs.
+- Repairs change only what they name, with Windows' own tools. Registry values and the hosts file are copied to the work folder first. Proxy, TLS and policy settings are never changed on a PC joined to a domain or to Microsoft Entra ID. The disk clean-up deletes only old files in the temporary and update-download folders and never follows a link.
 
 ## Choosing what to install
 
@@ -95,7 +111,7 @@ The top three go to the window as `cause` events. A cause can say that running t
 
 ## Demo mode
 
-`-Demo Success|Quiet|Locked|DiskErrors` plays a scripted run through the same events, without touching the PC. The window's **Demo** button uses it, and so do the tests. `-DemoFast` skips the waiting.
+`-Demo Success|Quiet|Locked|DiskErrors|Fixes` plays a scripted run through the same events, without touching the PC (`Fixes` is a repair run). The window's **Demo** button uses it, and so do the tests. `-DemoFast` skips the waiting.
 
 ## The installer
 

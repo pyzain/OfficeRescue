@@ -21,6 +21,9 @@ Like every program that runs as administrator, OfficeRescue's own window (and th
 
 ## What it changes
 
+- Repairs run only after you tick them and confirm (or name them with `-Mode Repair -Fix`). "Fix Office for me" makes a few quick, harmless ones by itself and says so before it starts: switching disabled services back on, setting the clock, clearing the DNS cache, removing a system proxy that does not answer, recreating a missing TEMP folder and removing an Office update source that points to a folder that no longer exists. Every repair uses Windows' own tools (sc, w32tm, ipconfig, netsh, chkdsk, fsutil, winmgmt, DISM, sfc, Office's own repair). Registry values and the hosts file are copied to the work folder before they are changed. On a PC joined to a domain or to Microsoft Entra ID, proxy, TLS and policy settings are left alone.
+- "Free up disk space" deletes only files older than two days (a week in Windows\Temp) in the temporary folders, Windows Update's download folder and the update-sharing cache. It never follows a link or leaves those folders. The Recycle Bin is only emptied when that is ticked on its own.
+
 - It deletes folders only from a fixed list: the Office program folders, the Click-to-Run folders and its own work folder. A folder that is a link or junction is refused, so a deletion cannot be sent somewhere else. Registry keys are exported before the manual clean-up removes them, and only keys under a fixed list of Office locations can be removed.
 - Your documents and Outlook data files are not touched. Open Office programs are closed before Office is removed, and the window names them first so you can save your work.
 - It never activates, cracks or licenses Office, and never reads product keys.

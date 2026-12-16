@@ -41,7 +41,7 @@ class GuiXaml {
     static [string[]] Names() {
         return [string[]]@(
             'Logo', 'Tagline', 'AdminBadge', 'AdminText', 'VersionText',
-            'HomePage', 'AdminWarn', 'AdminWarnText', 'ElevateBtn',
+            'HomePage', 'AdminWarn', 'AdminWarnText', 'ElevateBtn', 'ResumeBar', 'ResumeText', 'ResumeBtn', 'ResumeHide',
             'ActAuto', 'ActDiagnose', 'ActClean', 'ActInstall', 'ActVerify',
             'InstallCard', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
             'AddVisio', 'AddProject', 'LangBox', 'ArchBox',
@@ -50,8 +50,9 @@ class GuiXaml {
             'RunPage', 'RightScroll', 'Banner', 'BannerTitle', 'BannerSub', 'LiveHead', 'LiveDetail', 'BeatLine',
             'StepsPanel', 'PlanCard', 'PlanText',
             'TileElapsed', 'TileData', 'TileSpeed', 'TileSign',
-            'NowText', 'NowBar', 'HintText', 'CausesPanel', 'FindingsPanel', 'LogExpander', 'LogBox',
-            'StopBtn', 'ReportBtn', 'FolderBtn', 'CopyBtn', 'RestartBtn', 'AgainBtn', 'ForceBtn', 'BackBtn'
+            'NowText', 'NowBar', 'HintText', 'FixCard', 'FixHead', 'FixIntro', 'FixList', 'FixNote', 'FixBtn',
+            'CausesPanel', 'FindingsPanel', 'LogExpander', 'LogBox',
+            'StopBtn', 'ReportBtn', 'FolderBtn', 'CopyBtn', 'RestartBtn', 'AgainBtn', 'ForceBtn', 'NextBtn', 'BackBtn'
         )
     }
 
@@ -211,16 +212,30 @@ class GuiXaml {
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
 
-      <Border x:Name="AdminWarn" Grid.Row="0" Visibility="Collapsed" Background="#FFF4DB" BorderBrush="#E7C36A" BorderThickness="0,0,0,1" Padding="20,8">
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <TextBlock x:Name="AdminWarnText" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6B4A00"/>
-          <Button x:Name="ElevateBtn" Grid.Column="1" Content="Restart as administrator" Style="{StaticResource BtnGhost}"/>
-        </Grid>
-      </Border>
+      <StackPanel Grid.Row="0">
+        <Border x:Name="AdminWarn" Visibility="Collapsed" Background="#FFF4DB" BorderBrush="#E7C36A" BorderThickness="0,0,0,1" Padding="20,8">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="AdminWarnText" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6B4A00"/>
+            <Button x:Name="ElevateBtn" Grid.Column="1" Content="Restart as administrator" Style="{StaticResource BtnGhost}"/>
+          </Grid>
+        </Border>
+        <Border x:Name="ResumeBar" Visibility="Collapsed" Background="#E6F4EA" BorderBrush="#9BCBA6" BorderThickness="0,0,0,1" Padding="20,8">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="ResumeText" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#17462A" FontWeight="SemiBold"/>
+            <Button x:Name="ResumeBtn" Grid.Column="1" Content="Continue" Style="{StaticResource BtnPrimary}"/>
+            <Button x:Name="ResumeHide" Grid.Column="2" Content="Not now" Style="{StaticResource BtnGhost}"/>
+          </Grid>
+        </Border>
+      </StackPanel>
 
       <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <Grid Margin="20,16,20,8">
@@ -233,22 +248,22 @@ class GuiXaml {
           <Border Grid.Column="0" Style="{StaticResource Card}" VerticalAlignment="Top">
             <StackPanel>
               <TextBlock Text="What do you want to do?" Style="{StaticResource H2}"/>
-              <RadioButton x:Name="ActAuto" GroupName="act" IsChecked="True" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActDiagnose" GroupName="act" IsChecked="True" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Fix Office for me" FontWeight="SemiBold"/>
-                  <TextBlock Text="Recommended. Checks the PC, removes what is broken, installs Office fresh and checks the result." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Step 1: Check and fix this PC" FontWeight="SemiBold"/>
+                  <TextBlock Text="Start here. Finds what can stop Office from installing or working, and fixes it for you. Nothing is changed until you say yes." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
-              <RadioButton x:Name="ActDiagnose" GroupName="act" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActAuto" GroupName="act" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Only check this PC" FontWeight="SemiBold"/>
-                  <TextBlock Text="A health report about Windows, hardware, security software and Office. Nothing is changed." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Step 2: Fix Office for me" FontWeight="SemiBold"/>
+                  <TextBlock Text="Removes a broken Office, installs it fresh and checks the result. Small Windows problems are fixed on the way." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
-              <RadioButton x:Name="ActClean" GroupName="act" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActVerify" GroupName="act" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Remove Office" FontWeight="SemiBold"/>
-                  <TextBlock Text="Removes Office and its leftovers the official way. Nothing is installed." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Check and repair my Office" FontWeight="SemiBold"/>
+                  <TextBlock Text="For an Office that is installed but crashes or will not open: checks the apps and offers Microsoft's own repair." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
               <RadioButton x:Name="ActInstall" GroupName="act" Style="{StaticResource Choice}">
@@ -257,10 +272,10 @@ class GuiXaml {
                   <TextBlock Text="Downloads and installs the apps you choose. Nothing is removed first." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
-              <RadioButton x:Name="ActVerify" GroupName="act" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActClean" GroupName="act" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Check my Office" FontWeight="SemiBold"/>
-                  <TextBlock Text="Checks that the chosen apps are installed and ready." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Remove Office" FontWeight="SemiBold"/>
+                  <TextBlock Text="Removes Office and its leftovers the official way. Nothing is installed." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
             </StackPanel>
@@ -450,6 +465,16 @@ class GuiXaml {
               </StackPanel>
             </Border>
 
+            <Border x:Name="FixCard" Style="{StaticResource Card}" Margin="0,0,0,12" Visibility="Collapsed" BorderBrush="#0B7A78" BorderThickness="2">
+              <StackPanel>
+                <TextBlock x:Name="FixHead" Text="OfficeRescue can fix these for you" Style="{StaticResource H2}"/>
+                <TextBlock x:Name="FixIntro" Style="{StaticResource Small}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                <StackPanel x:Name="FixList"/>
+                <TextBlock x:Name="FixNote" Style="{StaticResource Small}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+                <Button x:Name="FixBtn" Content="Fix the ticked problems" Style="{StaticResource BtnPrimary}" HorizontalAlignment="Left" Padding="22,9"/>
+              </StackPanel>
+            </Border>
+
             <StackPanel x:Name="CausesPanel"/>
             <StackPanel x:Name="FindingsPanel"/>
 
@@ -471,6 +496,7 @@ class GuiXaml {
           <Button x:Name="RestartBtn" Content="Restart Windows now" Style="{StaticResource BtnDanger}"/>
           <Button x:Name="AgainBtn" Content="Try again" Style="{StaticResource BtnGhost}"/>
           <Button x:Name="ForceBtn" Content="Try anyway" Style="{StaticResource BtnGhost}"/>
+          <Button x:Name="NextBtn" Content="Next: Fix Office for me" Style="{StaticResource BtnPrimary}"/>
           <Button x:Name="BackBtn" Content="Back to start" Style="{StaticResource BtnPrimary}"/>
         </WrapPanel>
       </Border>
@@ -508,10 +534,19 @@ class GuiXaml {
         $bar = '#2F6FB0'
         if ($tone -eq 'warn') { $bg = '#FFF4DB'; $bar = '#D98A00' }
         if ($tone -eq 'bad') { $bg = '#FDECEA'; $bar = '#C73E31' }
+        if ($tone -eq 'good') { $bg = '#E6F4EA'; $bar = '#1E8E4E' }
         return ('<Border ' + [GuiXaml]::Ns() + ' Background="' + $bg + '" BorderBrush="' + $bar + '" BorderThickness="4,0,0,0" CornerRadius="6" Padding="12,9" Margin="0,0,0,8">' +
             '<StackPanel><TextBlock FontWeight="SemiBold" TextWrapping="Wrap" Foreground="#17212B"/>' +
             '<TextBlock FontSize="12" Foreground="#44546A" TextWrapping="Wrap" Margin="0,3,0,0"/>' +
             '<TextBlock FontSize="12" Foreground="#17212B" TextWrapping="Wrap" Margin="0,3,0,0"/></StackPanel></Border>')
+    }
+
+    # One repair in the "can fix" list: a tick box with the title, what it does, and why and how long.
+    static [string] FixRow() {
+        return ('<CheckBox ' + [GuiXaml]::Ns() + ' Margin="0,0,0,12" VerticalContentAlignment="Top">' +
+            '<StackPanel Margin="6,0,0,0"><TextBlock FontWeight="SemiBold" TextWrapping="Wrap" Foreground="#17212B"/>' +
+            '<TextBlock FontSize="12" Foreground="#44546A" TextWrapping="Wrap" Margin="0,2,0,0"/>' +
+            '<TextBlock FontSize="12" Foreground="#0B5F5E" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel></CheckBox>')
     }
 
     static [string] CauseCard() {

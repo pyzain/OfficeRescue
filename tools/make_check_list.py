@@ -86,6 +86,46 @@ def find_calls(body):
     return calls
 
 
+def repair_lines():
+    """The table of repairs, read from the RepairInfo entries of the repair catalog."""
+    text = open(os.path.join(ROOT, 'src', '63-engine-repair.ps1'), encoding='utf-8').read().replace('\r\n', '\n')
+    rows = []
+    for m in re.finditer(r"\$r = \[RepairInfo\]::new\((.*?)\)\n(.*?)\$l\.Add\(\$r\)", text, flags=re.S):
+        a = split_args(m.group(1))
+        rid, title, time = literal_text(a[0]), literal_text(a[1]), literal_text(a[3])
+        flags = m.group(2)
+        fm = re.search(r"\$r\.For = @\((.*?)\)", flags)
+        found = [literal_text(x) for x in split_args(fm.group(1))] if fm else []
+        notes = []
+        if '$r.Quick = $true' in flags:
+            notes.append('done on the way by Fix Office for me')
+        if '$r.NotOnManaged = $true' in flags:
+            notes.append('never on a work or school PC')
+        if '$r.Ticked = $false' in flags:
+            notes.append('optional, not ticked')
+        if '$r.Internet = $true' in flags:
+            notes.append('needs the internet')
+        restart = 'yes' if '$r.Restart = $true' in flags else ''
+        offered = ', '.join('`%s`' % f for f in found) if found else 'see the notes'
+        rows.append((rid, title, offered, time, restart, '; '.join(notes)))
+    out = [
+        '## What OfficeRescue can fix',
+        '',
+        'After a check, these repairs are offered for the findings in the second column. Nothing runs until the person',
+        'ticks it and confirms (`-Mode Repair -Fix ID,ID` from PowerShell). Every one uses Windows\' own tools and keeps',
+        'a copy of any setting it changes. `SPACE` is also offered, unticked, when 1 GB or more of old temporary files',
+        'can be cleared, `RECYCLE` when the Recycle Bin holds 100 MB or more, and Office\'s own repairs in',
+        '"Check and repair my Office".',
+        '',
+        '| Id | Repair | Offered for | Time | Restart | Notes |',
+        '| --- | --- | --- | --- | --- | --- |',
+    ]
+    for r in rows:
+        out.append('| `%s` | %s | %s | %s | %s | %s |' % r)
+    out.append('')
+    return out
+
+
 def main():
     sections = []
     for fn in FILES:
@@ -134,6 +174,7 @@ def main():
         for fid, sev, txt, blocking in rows:
             lines.append('| `%s` | %s | %s | %s |' % (fid, sev, txt.replace('|', '/'), 'yes' if blocking else ''))
         lines.append('')
+    lines.extend(repair_lines())
     out = os.path.join(ROOT, 'docs', 'WHAT-IT-CHECKS.md')
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'w', encoding='utf-8', newline='\n') as f:

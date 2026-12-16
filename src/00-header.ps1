@@ -10,8 +10,11 @@
       Gui           The window (default). Needs a desktop session; falls back to the menu otherwise.
       Menu          Interactive console menu.
       Diagnose      READ-ONLY. Collects a redacted health report about Windows, hardware, security
-                    software, network, installer state and every trace of Office, then ranks the
-                    likely causes by the evidence found.
+                    software, network, installer state and every trace of Office, ranks the likely
+                    causes by the evidence found and lists what OfficeRescue can fix (see Repair).
+      Repair        Fixes the problems named with -Fix, with Windows' own tools (DISM, sfc, chkdsk,
+                    winmgmt, netsh, w32tm, Office's Quick or Online Repair). Copies are kept of every
+                    setting it changes. Diagnose lists the ids that apply to this PC.
       Clean         Removes existing Office: Office Deployment Tool "Remove All", then Microsoft's
                     Support and Recovery Assistant scrub, then (with -Aggressive, or automatically in
                     Auto/GUI runs when traces are left) the documented manual leftover removal with
@@ -19,7 +22,7 @@
       Install       Gets the Office Deployment Tool (signature checked), downloads Office to disk,
                     installs the apps you choose and watches the install for signs of life.
       Auto          Preflight, Clean (only if needed), Install, Verify.
-      Verify        Checks that the expected apps are really installed.
+      Verify        Checks that the expected apps are really installed and offers Office's own repair.
       ScanTemplate  Reads an .xlsx/.xlsm/.xltx and reports the minimum Excel version it needs.
       Shortcut      Creates a desktop shortcut with the OfficeRescue icon.
       SelfTest      Runs the built-in tests. Changes nothing on the system.
@@ -32,6 +35,11 @@
 
 .PARAMETER Mode
     What to do. See DESCRIPTION.
+
+.PARAMETER Fix
+    With -Mode Repair: comma separated repair ids, for example SPACE,WINHEALTH. The ids are SERVICES,
+    TEMPDIR, CLOCK, DNS, PROXY, HOSTS, TLS12, MSIPOLICY, UPDATESOURCE, PAGEFILE, SPACE, RECYCLE, WMI,
+    DRIVE, WINHEALTH, OFFICEQUICK and OFFICEONLINE.
 
 .PARAMETER Product
     'Auto' (Microsoft 365), a catalog key such as M365-Home, 2024-Home, 2021-HomeBusiness, or a raw
@@ -124,7 +132,7 @@
     Machine-readable output: one JSON event per line. Used by the window to follow the engine.
 
 .PARAMETER Demo
-    Plays a scripted run (Success, Quiet, Locked, DiskErrors) without touching the system. Works with
+    Plays a scripted run (Success, Quiet, Locked, DiskErrors, Fixes) without touching the system. Works with
     the window and with -EventStream, to preview what each situation looks like.
 
 .PARAMETER DemoFast
@@ -134,6 +142,8 @@
     .\OfficeRescue.ps1
 .EXAMPLE
     .\OfficeRescue.ps1 -Mode Diagnose
+.EXAMPLE
+    .\OfficeRescue.ps1 -Mode Repair -Fix SPACE,WINHEALTH
 .EXAMPLE
     .\OfficeRescue.ps1 -Mode Auto -Product M365-Home -Apps Word,Excel,PowerPoint,Outlook
 .EXAMPLE
@@ -146,8 +156,10 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Gui', 'Menu', 'Diagnose', 'Clean', 'Install', 'Auto', 'Verify', 'ScanTemplate', 'Shortcut', 'SelfTest', 'GuiCheck')]
+    [ValidateSet('Gui', 'Menu', 'Diagnose', 'Repair', 'Clean', 'Install', 'Auto', 'Verify', 'ScanTemplate', 'Shortcut', 'SelfTest', 'GuiCheck')]
     [string]$Mode = 'Gui',
+
+    [string]$Fix = '',
 
     [string]$Product = 'Auto',
 
@@ -166,7 +178,7 @@ param(
     [string]$CancelFile = '',
     [int]$ParentPid = 0,
 
-    [ValidateSet('', 'Success', 'Quiet', 'Locked', 'DiskErrors')]
+    [ValidateSet('', 'Success', 'Quiet', 'Locked', 'DiskErrors', 'Fixes')]
     [string]$Demo = '',
 
     [switch]$DemoFast,
@@ -198,7 +210,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$script:ToolVersion = '2.0.2'
+$script:ToolVersion = '2.1.0'
 $script:OnWindows = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
 # Windows can lock PowerShell into a restricted mode (AppLocker / Device Guard). Classes, windows and the
 # installer helpers do not work there, so say so plainly instead of failing with a confusing error.
@@ -296,7 +308,7 @@ function Hide-RescueConsole {
 
 $script:ElevationDeclined = $false
 if ($script:OnWindows) {
-    $modesNeedingAdmin = @('Gui', 'Menu', 'Diagnose', 'Clean', 'Install', 'Auto', 'Verify')
+    $modesNeedingAdmin = @('Gui', 'Menu', 'Diagnose', 'Repair', 'Clean', 'Install', 'Auto', 'Verify')
     $needAdmin = ($modesNeedingAdmin -contains $Mode) -and (-not (Test-RescueAdmin)) -and (-not $NoElevate) -and ([string]::IsNullOrEmpty($Demo))
     $needFix64 = [Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProcess) -and ($PSVersionTable.PSEdition -ne 'Core')
     if ($needAdmin -or $needFix64) {

@@ -10,8 +10,11 @@
       Gui           The window (default). Needs a desktop session; falls back to the menu otherwise.
       Menu          Interactive console menu.
       Diagnose      READ-ONLY. Collects a redacted health report about Windows, hardware, security
-                    software, network, installer state and every trace of Office, then ranks the
-                    likely causes by the evidence found.
+                    software, network, installer state and every trace of Office, ranks the likely
+                    causes by the evidence found and lists what OfficeRescue can fix (see Repair).
+      Repair        Fixes the problems named with -Fix, with Windows' own tools (DISM, sfc, chkdsk,
+                    winmgmt, netsh, w32tm, Office's Quick or Online Repair). Copies are kept of every
+                    setting it changes. Diagnose lists the ids that apply to this PC.
       Clean         Removes existing Office: Office Deployment Tool "Remove All", then Microsoft's
                     Support and Recovery Assistant scrub, then (with -Aggressive, or automatically in
                     Auto/GUI runs when traces are left) the documented manual leftover removal with
@@ -19,7 +22,7 @@
       Install       Gets the Office Deployment Tool (signature checked), downloads Office to disk,
                     installs the apps you choose and watches the install for signs of life.
       Auto          Preflight, Clean (only if needed), Install, Verify.
-      Verify        Checks that the expected apps are really installed.
+      Verify        Checks that the expected apps are really installed and offers Office's own repair.
       ScanTemplate  Reads an .xlsx/.xlsm/.xltx and reports the minimum Excel version it needs.
       Shortcut      Creates a desktop shortcut with the OfficeRescue icon.
       SelfTest      Runs the built-in tests. Changes nothing on the system.
@@ -32,6 +35,11 @@
 
 .PARAMETER Mode
     What to do. See DESCRIPTION.
+
+.PARAMETER Fix
+    With -Mode Repair: comma separated repair ids, for example SPACE,WINHEALTH. The ids are SERVICES,
+    TEMPDIR, CLOCK, DNS, PROXY, HOSTS, TLS12, MSIPOLICY, UPDATESOURCE, PAGEFILE, SPACE, RECYCLE, WMI,
+    DRIVE, WINHEALTH, OFFICEQUICK and OFFICEONLINE.
 
 .PARAMETER Product
     'Auto' (Microsoft 365), a catalog key such as M365-Home, 2024-Home, 2021-HomeBusiness, or a raw
@@ -124,7 +132,7 @@
     Machine-readable output: one JSON event per line. Used by the window to follow the engine.
 
 .PARAMETER Demo
-    Plays a scripted run (Success, Quiet, Locked, DiskErrors) without touching the system. Works with
+    Plays a scripted run (Success, Quiet, Locked, DiskErrors, Fixes) without touching the system. Works with
     the window and with -EventStream, to preview what each situation looks like.
 
 .PARAMETER DemoFast
@@ -134,6 +142,8 @@
     .\OfficeRescue.ps1
 .EXAMPLE
     .\OfficeRescue.ps1 -Mode Diagnose
+.EXAMPLE
+    .\OfficeRescue.ps1 -Mode Repair -Fix SPACE,WINHEALTH
 .EXAMPLE
     .\OfficeRescue.ps1 -Mode Auto -Product M365-Home -Apps Word,Excel,PowerPoint,Outlook
 .EXAMPLE
@@ -146,8 +156,10 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Gui', 'Menu', 'Diagnose', 'Clean', 'Install', 'Auto', 'Verify', 'ScanTemplate', 'Shortcut', 'SelfTest', 'GuiCheck')]
+    [ValidateSet('Gui', 'Menu', 'Diagnose', 'Repair', 'Clean', 'Install', 'Auto', 'Verify', 'ScanTemplate', 'Shortcut', 'SelfTest', 'GuiCheck')]
     [string]$Mode = 'Gui',
+
+    [string]$Fix = '',
 
     [string]$Product = 'Auto',
 
@@ -166,7 +178,7 @@ param(
     [string]$CancelFile = '',
     [int]$ParentPid = 0,
 
-    [ValidateSet('', 'Success', 'Quiet', 'Locked', 'DiskErrors')]
+    [ValidateSet('', 'Success', 'Quiet', 'Locked', 'DiskErrors', 'Fixes')]
     [string]$Demo = '',
 
     [switch]$DemoFast,
@@ -198,7 +210,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$script:ToolVersion = '2.0.2'
+$script:ToolVersion = '2.1.0'
 $script:OnWindows = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
 # Windows can lock PowerShell into a restricted mode (AppLocker / Device Guard). Classes, windows and the
 # installer helpers do not work there, so say so plainly instead of failing with a confusing error.
@@ -296,7 +308,7 @@ function Hide-RescueConsole {
 
 $script:ElevationDeclined = $false
 if ($script:OnWindows) {
-    $modesNeedingAdmin = @('Gui', 'Menu', 'Diagnose', 'Clean', 'Install', 'Auto', 'Verify')
+    $modesNeedingAdmin = @('Gui', 'Menu', 'Diagnose', 'Repair', 'Clean', 'Install', 'Auto', 'Verify')
     $needAdmin = ($modesNeedingAdmin -contains $Mode) -and (-not (Test-RescueAdmin)) -and (-not $NoElevate) -and ([string]::IsNullOrEmpty($Demo))
     $needFix64 = [Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProcess) -and ($PSVersionTable.PSEdition -ne 'Core')
     if ($needAdmin -or $needFix64) {
@@ -564,6 +576,8 @@ class Report {
     [object] $Findings
     [object] $Facts
     [object] $Excerpts
+    # the repairs OfficeRescue can make for these findings (RepairInfo)
+    [object] $Offers
     [datetime] $Started
     hidden [Redactor] $Red
 
@@ -572,6 +586,7 @@ class Report {
         $this.Findings = [System.Collections.Generic.List[object]]::new()
         $this.Facts = [ordered]@{}
         $this.Excerpts = [ordered]@{}
+        $this.Offers = @()
         $this.Started = [datetime]::Now
     }
 
@@ -692,6 +707,22 @@ class Report {
                 $rank++
             }
         }
+        if (@($this.Offers).Count -gt 0) {
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('WHAT OFFICERESCUE CAN FIX')
+            [void]$sb.AppendLine('------------------------------------------------------------------------')
+            $ids = [System.Collections.Generic.List[string]]::new()
+            foreach ($o in $this.Offers) {
+                $mark = '[ ]'
+                if ($o.Ticked) { $mark = '[x]'; $ids.Add($o.Id) }
+                [void]$sb.AppendLine($mark + ' ' + $o.Id + '  ' + $o.Title + '  (' + $o.Time + ')')
+                if ($o.Reason) { [void]$sb.AppendLine('       for: ' + $this.Red.RedactText($o.Reason)) }
+                [void]$sb.AppendLine('       what: ' + $o.What)
+            }
+            [void]$sb.AppendLine('In the window: tick them and press "Fix the ticked problems". From PowerShell, as administrator:')
+            if ($ids.Count -eq 0) { foreach ($o in $this.Offers) { $ids.Add($o.Id) } }
+            [void]$sb.AppendLine('  .\OfficeRescue.ps1 -Mode Repair -Fix ' + ($ids.ToArray() -join ','))
+        }
         [void]$sb.AppendLine('')
         [void]$sb.AppendLine('FACTS')
         [void]$sb.AppendLine('------------------------------------------------------------------------')
@@ -721,6 +752,8 @@ class Report {
         if ($null -ne $hypotheses) {
             foreach ($x in $hypotheses) { $h.Add([ordered]@{ id = $x.Id; title = $x.Title; strength = $x.Strength(); score = $x.Score; evidence = @($x.Evidence); plan = $x.Plan }) }
         }
+        $fx = [System.Collections.Generic.List[object]]::new()
+        foreach ($o in $this.Offers) { $fx.Add([ordered]@{ id = $o.Id; title = $o.Title; ticked = [bool]$o.Ticked; time = $o.Time; restart = [bool]$o.Restart; reason = $this.Red.RedactText([string]$o.Reason) }) }
         $doc = [ordered]@{
             tool       = 'OfficeRescue'
             version    = $toolVersion
@@ -728,6 +761,7 @@ class Report {
             meta       = $meta
             findings   = $f.ToArray()
             hypotheses = $h.ToArray()
+            repairs    = $fx.ToArray()
             facts      = $this.Facts
             excerpts   = $this.Excerpts
         }
@@ -768,6 +802,11 @@ class Ctx {
     [string] $Language = 'MatchOS'
     [string] $Apps = 'Word,Excel,PowerPoint'
     [string] $TemplatePath = ''
+    # -Mode Repair: the repair ids to run
+    [string] $Fix = ''
+    # measured by the check: what "Free up disk space" and "Empty the Recycle Bin" would free (-1 = not measured)
+    [long] $Freeable = -1
+    [long] $Recycle = -1
     [int] $StallMinutes = 12
     [int] $MaxAttempts = 2
     [bool] $EventStream = $false
@@ -1472,6 +1511,17 @@ class NetUtil {
     }
 
     # Any HTTP answer (even 404) proves routing + TLS + proxy path. Returns the Date header for clock checks.
+    # Minutes this PC's clock is ahead of a server's HTTP "Date" header (negative: behind). NaN when unreadable.
+    static [double] SkewMinutes([string]$dateHeader) {
+        $result = [double]::NaN
+        $dt = [datetime]::MinValue
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([datetime]::TryParse($dateHeader, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) {
+            $result = ([datetime]::UtcNow - $dt).TotalMinutes
+        }
+        return $result
+    }
+
     static [hashtable] HttpProbe([string]$url, [int]$timeoutMs) {
         $r = @{ Answered = $false; Status = 0; Ms = -1; Date = ''; Error = ''; ViaProxy = $false }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2153,10 +2203,60 @@ class SecurityScan {
 
 # What Windows logged since this run started. Disk, file system and hardware events that appear WHILE
 # the install runs are far stronger evidence than the 30-day history.
+# Which disk a disk event is about. A USB stick or a memory card pulled out without "Eject" fills the System
+# log with the same events as a failing drive, so they only count against the drive Windows is on.
+class DiskEvents {
+    static [int] $SystemCache = -2
+
+    # The disk number an event names: "\Device\Harddisk1\DR1" in its data (any language) or "Disk 1" in its
+    # English text. -1 when it names none.
+    static [int] DiskOf([string[]]$data, [string]$message) {
+        foreach ($d in $data) {
+            $m = [regex]::Match([string]$d, '(?i)\\Device\\Harddisk(\d+)\\')
+            if ($m.Success) { return [int]$m.Groups[1].Value }
+        }
+        $m2 = [regex]::Match([string]$message, '(?i)\\Device\\Harddisk(\d+)\\')
+        if ($m2.Success) { return [int]$m2.Groups[1].Value }
+        $m3 = [regex]::Match([string]$message, '(?i)\bDisk (\d+)\b')
+        if ($m3.Success) { return [int]$m3.Groups[1].Value }
+        return -1
+    }
+
+    # The text of every data field of an event record.
+    static [string[]] DataOf([object]$record) {
+        $out = [System.Collections.Generic.List[string]]::new()
+        try { foreach ($p in $record.Properties) { $out.Add([string]$p.Value) } } catch { }
+        return $out.ToArray()
+    }
+
+    # Number of the disk that holds a drive letter, -1 when it cannot be told.
+    static [int] DiskOfDrive([string]$letter) {
+        $l = ([string]$letter).Trim().TrimEnd([char]':', [char]'\')
+        if ($l.Length -ne 1) { return -1 }
+        $part = [CimUtil]::First('MSFT_Partition', 'root\Microsoft\Windows\Storage', ("DriveLetter='" + $l + "'"))
+        if ($null -eq $part) { return -1 }
+        return [int]$part.DiskNumber
+    }
+
+    static [int] SystemDisk() {
+        if ([DiskEvents]::SystemCache -lt -1) {
+            [DiskEvents]::SystemCache = [DiskEvents]::DiskOfDrive([EnvUtil]::Get('SystemDrive'))
+        }
+        return [DiskEvents]::SystemCache
+    }
+
+    # An event counts when it is about the system disk, or when either side is unknown (better a warning too many).
+    static [bool] Counts([int]$disk, [int]$systemDisk) {
+        if ($disk -lt 0 -or $systemDisk -lt 0) { return $true }
+        return ($disk -eq $systemDisk)
+    }
+}
+
 class WatchEvent {
     [string] $Kind = ''
     [int] $EventId = 0
     [string] $Provider = ''
+    [int] $Disk = -1
     [datetime] $Time = [datetime]::MinValue
     [string] $Text = ''
 
@@ -2195,6 +2295,7 @@ class RunWatch {
                 $w.Kind = $kind
                 $w.EventId = [int]$e.Id
                 $w.Provider = [string]$e.ProviderName
+                if ($kind -eq 'Disk') { $w.Disk = [DiskEvents]::DiskOf([DiskEvents]::DataOf($e), [string]$e.Message) }
                 $w.Time = [datetime]$e.TimeCreated
                 $first = ([string]$e.Message -split "`r?`n")[0]
                 $w.Text = [Fmt]::Trunc($first, 160)
@@ -3373,28 +3474,49 @@ class PerfCheck : DiagCheck {
     PerfCheck([Ctx]$ctx) {
         $this.Ctx = $ctx; $this.Name = 'perf'; $this.Title = 'Live load: CPU, disk, memory (6 s sample)'; $this.Category = 'Performance'
     }
+    # Real memory pressure: almost all of the commit limit in use, or little memory left while Windows keeps
+    # reading pages back from disk. Hard faults alone prove nothing: every program file read counts as one.
+    static [bool] MemoryShort([double]$hardPerSec, [double]$availMb, [double]$totalMb, [double]$commitPct) {
+        if ($commitPct -ge 90) { return $true }
+        $floor = [Math]::Max(500.0, $totalMb * 0.08)
+        return ($availMb -gt 0 -and $availMb -lt $floor -and $hardPerSec -gt 300)
+    }
+
     [void] Run() {
         $cpu = [System.Collections.Generic.List[double]]::new()
         $disk = [System.Collections.Generic.List[double]]::new()
         $queue = [System.Collections.Generic.List[double]]::new()
         $hard = [System.Collections.Generic.List[double]]::new()
+        $avail = [System.Collections.Generic.List[double]]::new()
+        $commit = [System.Collections.Generic.List[double]]::new()
         for ($i = 0; $i -lt 6; $i++) {
             $p = [CimUtil]::First('Win32_PerfFormattedData_PerfOS_Processor', '', "Name='_Total'")
             if ($null -ne $p) { $cpu.Add([double]$p.PercentProcessorTime) }
             $d = [CimUtil]::First('Win32_PerfFormattedData_PerfDisk_PhysicalDisk', '', "Name='_Total'")
             if ($null -ne $d) { $disk.Add([double]$d.PercentDiskTime); $queue.Add([double]$d.CurrentDiskQueueLength) }
             $m = [CimUtil]::First('Win32_PerfFormattedData_PerfOS_Memory')
-            if ($null -ne $m) { $hard.Add([double]$m.PagesInputPersec) }
+            if ($null -ne $m) {
+                $hard.Add([double]$m.PagesInputPersec)
+                $avail.Add([double]$m.AvailableMBytes)
+                $commit.Add([double]$m.PercentCommittedBytesInUse)
+            }
             Start-Sleep -Milliseconds 900
         }
         $avgCpu = $this.Avg($cpu)
         $avgDisk = $this.Avg($disk)
         $avgQueue = $this.Avg($queue)
         $avgHard = $this.Avg($hard)
+        $avgAvail = $this.Avg($avail)
+        $avgCommit = $this.Avg($commit)
+        $totalMb = 0.0
+        $os = [CimUtil]::First('Win32_OperatingSystem')
+        if ($null -ne $os) { $totalMb = ([double]$os.TotalVisibleMemorySize) / 1024.0 }
         $this.Fact('CPU busy avg/max (%)', ([string][Math]::Round($avgCpu, 0) + ' / ' + [string]$this.Max($cpu)))
         $this.Fact('Disk busy avg/max (%)', ([string][Math]::Round($avgDisk, 0) + ' / ' + [string]$this.Max($disk)))
         $this.Fact('Disk queue length avg', [Math]::Round($avgQueue, 1))
         $this.Fact('Hard page faults avg (pages/s)', [Math]::Round($avgHard, 0))
+        $this.Fact('Available memory avg (MB)', [Math]::Round($avgAvail, 0))
+        $this.Fact('Committed memory in use avg (%)', [Math]::Round($avgCommit, 0))
 
         $top = [System.Collections.Generic.List[string]]::new()
         $procs = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 8)
@@ -3407,10 +3529,16 @@ class PerfCheck : DiagCheck {
         if ($avgDisk -gt 90 -and $avgQueue -gt 2) {
             $this.Note('PERF.DISK', [Severity]::Warn, ('Disk is saturated (' + [Math]::Round($avgDisk, 0) + '% busy, queue ' + [Math]::Round($avgQueue, 1) + ')'), 'A 100% busy disk is the classic cause of a "frozen" PC and of installers that seem stuck.', 'Let background work finish; check the disk health findings.')
         }
-        if ($avgHard -gt 300) {
-            $this.Note('PERF.MEM', [Severity]::Warn, ('Heavy paging (' + [Math]::Round($avgHard, 0) + ' hard faults/s)'), 'The PC is short of RAM and is reading memory back from disk constantly.', 'Close programs; more RAM is the real fix.')
+        $short = [PerfCheck]::MemoryShort($avgHard, $avgAvail, $totalMb, $avgCommit)
+        $memWhy = 'Windows is short of memory right now, so it keeps moving data between memory and the disk. Installs become very slow.'
+        $memFix = 'Close programs you do not need (a browser with many tabs uses the most), then try again. More memory (RAM) is the lasting fix.'
+        if ($short -and $avgCommit -ge 90) {
+            $this.Note('PERF.MEM', [Severity]::Warn, ('Memory is almost used up (' + [string][Math]::Round($avgCommit, 0) + '% of the limit in use)'), $memWhy, $memFix)
         }
-        if ($avgCpu -le 80 -and $avgDisk -le 90 -and $avgHard -le 300) { $this.Pass('PERF.OK', 'No sustained CPU, disk or paging saturation during the sample') }
+        elseif ($short) {
+            $this.Note('PERF.MEM', [Severity]::Warn, ('Memory is nearly full (' + [string][Math]::Round($avgAvail, 0) + ' MB free, ' + [string][Math]::Round($avgHard, 0) + ' pages read back from disk per second)'), $memWhy, $memFix)
+        }
+        if ($avgCpu -le 80 -and $avgDisk -le 90 -and (-not $short)) { $this.Pass('PERF.OK', 'No sustained CPU, disk or memory pressure during the sample') }
     }
 
     hidden [double] Avg([object]$list) {
@@ -3550,7 +3678,7 @@ class ServicesCheck : DiagCheck {
         }
         $wmi = $map['winmgmt']
         if ($null -ne $wmi -and [string]$wmi.StartMode -eq 'Disabled') {
-            $this.Note('SVC.WMI', [Severity]::Warn, 'WMI service is disabled', 'Many diagnostics (including this one) depend on it.', 'Set Windows Management Instrumentation to Automatic.')
+            $this.Note('SVC.WMI.DISABLED', [Severity]::Warn, 'WMI service is disabled', 'Many diagnostics (including this one) depend on it.', 'Set Windows Management Instrumentation to Automatic.')
         }
         $sched = $map['schedule']
         if ($null -ne $sched -and [string]$sched.StartMode -eq 'Disabled') {
@@ -3676,6 +3804,72 @@ class DiskSpeedCheck : DiagCheck {
     }
 }
 
+# Lines of the Windows hosts file that point Microsoft names somewhere else. Privacy "blocker" tools add
+# them. Only the names Office setup, sign-in and Windows repair need are a problem; blocked telemetry is not,
+# so the repair leaves those lines alone.
+class HostsFile {
+    static [string] Path() {
+        return [EnvUtil]::Join([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'System32\drivers\etc'), 'hosts')
+    }
+
+    static [bool] Needed([string]$name) {
+        $n = ([string]$name).Trim().TrimEnd([char]'.').ToLowerInvariant()
+        if ($n -match '(^|\.)officecdn\.microsoft\.com(\.edgesuite\.net)?$') { return $true }
+        if ($n -match '(^|\.)officeapps\.live\.com$') { return $true }
+        if ($n -match '(^|\.)(config\.office\.com|office\.com|officeclient\.microsoft\.com|officeredir\.microsoft\.com)$') { return $true }
+        if ($n -match '^(go\.microsoft\.com|download\.microsoft\.com|aka\.ms)$') { return $true }
+        if ($n -match '(^|\.)(login\.microsoftonline\.com|login\.live\.com|account\.live\.com)$') { return $true }
+        if ($n -match '(^|\.)(windowsupdate\.com|update\.microsoft\.com|delivery\.mp\.microsoft\.com)$') { return $true }
+        return $false
+    }
+
+    # The address and the names of a line; empty when the line is blank or a comment.
+    static [string[]] Tokens([string]$line) {
+        $t = ([string]$line).Trim()
+        if ($t.Length -eq 0 -or $t.StartsWith('#')) { return [string[]]@() }
+        $hash = $t.IndexOf('#')
+        if ($hash -ge 0) { $t = $t.Substring(0, $hash).Trim() }
+        return [string[]]$t.Split([char[]]@(' ', [char]9), [System.StringSplitOptions]::RemoveEmptyEntries)
+    }
+
+    static [bool] IsNullAddress([string]$address) {
+        return [bool]($address -match '^(0\.0\.0\.0|127\.\d+\.\d+\.\d+|::1|::)$')
+    }
+
+    # 'office' (blocks a name Office needs), 'block' (blocks another Microsoft name), 'map' (sends a Microsoft
+    # name to another address) or '' for every other line.
+    static [string] Kind([string]$line) {
+        $tokens = [HostsFile]::Tokens($line)
+        if ($tokens.Length -lt 2) { return '' }
+        $names = $tokens[1..($tokens.Length - 1)]
+        if ((($names -join ' ')) -notmatch '(?i)microsoft|office|live\.com|windowsupdate|msedge|azureedge|msft|msocdn|sharepoint|onedrive|akamai|aka\.ms') { return '' }
+        if (-not [HostsFile]::IsNullAddress($tokens[0])) { return 'map' }
+        foreach ($n in $names) { if ([HostsFile]::Needed($n)) { return 'office' } }
+        return 'block'
+    }
+
+    static [string] Names([string]$line) {
+        $tokens = [HostsFile]::Tokens($line)
+        if ($tokens.Length -lt 2) { return '' }
+        return ($tokens[1..($tokens.Length - 1)] -join ' ')
+    }
+
+    # The file with every line that blocks a name Office needs turned into a comment. Other names on the same
+    # line stay blocked on a new line of their own, so a privacy choice is kept.
+    static [string[]] Unblock([string[]]$lines, [string]$note) {
+        $out = [System.Collections.Generic.List[string]]::new()
+        foreach ($l in $lines) {
+            if ([HostsFile]::Kind($l) -ne 'office') { $out.Add($l); continue }
+            $tokens = [HostsFile]::Tokens($l)
+            $keep = [System.Collections.Generic.List[string]]::new()
+            foreach ($n in $tokens[1..($tokens.Length - 1)]) { if (-not [HostsFile]::Needed($n)) { $keep.Add($n) } }
+            $out.Add('# ' + $note + ': ' + $l.Trim())
+            if ($keep.Count -gt 0) { $out.Add($tokens[0] + ' ' + ($keep.ToArray() -join ' ')) }
+        }
+        return $out.ToArray()
+    }
+}
+
 class NetCheck : DiagCheck {
     NetCheck([Ctx]$ctx) {
         $this.Ctx = $ctx; $this.Name = 'net'; $this.Title = 'Network, proxy, TLS and clock'; $this.Category = 'Network'; $this.Quick = $true
@@ -3703,15 +3897,7 @@ class NetCheck : DiagCheck {
         return $s
     }
 
-    hidden [double] SkewMinutes([string]$dateHeader) {
-        $result = [double]::NaN
-        $dt = [datetime]::MinValue
-        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
-        if ([datetime]::TryParse($dateHeader, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) {
-            $result = ([datetime]::UtcNow - $dt).TotalMinutes
-        }
-        return $result
-    }
+    hidden [double] SkewMinutes([string]$dateHeader) { return [NetUtil]::SkewMinutes($dateHeader) }
 
     [void] Run() {
         $ie = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
@@ -3826,32 +4012,36 @@ class NetCheck : DiagCheck {
         $this.Fact('Proxy environment variables set', $envProxies.ToArray())
 
         # hosts file: privacy "blockers" often null-route Microsoft domains
-        $hostsPath = [EnvUtil]::Join([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'System32\drivers\etc'), 'hosts')
+        $hostsPath = [HostsFile]::Path()
+        $needed = [System.Collections.Generic.List[string]]::new()
         $blocked = [System.Collections.Generic.List[string]]::new()
         $mapped = [System.Collections.Generic.List[string]]::new()
         if ([System.IO.File]::Exists($hostsPath)) {
             foreach ($line in [System.IO.File]::ReadAllLines($hostsPath)) {
-                $t = $line.Trim()
-                if ($t.Length -eq 0 -or $t.StartsWith('#')) { continue }
-                $hash = $t.IndexOf('#')
-                if ($hash -ge 0) { $t = $t.Substring(0, $hash).Trim() }
-                if ($t -notmatch '(?i)microsoft|office|live\.com|windowsupdate|msedge|azureedge|msft|msocdn|sharepoint|onedrive|akamai') { continue }
-                $tokens = $t.Split([char[]]@(' ', [char]9), [System.StringSplitOptions]::RemoveEmptyEntries)
-                if ($tokens.Length -lt 2) { continue }
-                $names = ($tokens[1..($tokens.Length - 1)] -join ' ')
-                if ($tokens[0] -match '^(0\.0\.0\.0|127\.\d+\.\d+\.\d+|::1|::)$') { $blocked.Add($names) } else { $mapped.Add($names) }
+                switch ([HostsFile]::Kind($line)) {
+                    'office' { $needed.Add([HostsFile]::Names($line)) }
+                    'block' { $blocked.Add([HostsFile]::Names($line)) }
+                    'map' { $mapped.Add([HostsFile]::Names($line)) }
+                }
             }
         }
-        $this.Fact('hosts-file entries that null-route Microsoft/Office names', $blocked.Count)
+        $this.Fact('hosts-file entries that null-route names Office needs', $needed.Count)
+        $this.Fact('hosts-file entries that null-route other Microsoft names', $blocked.Count)
         $this.Fact('hosts-file entries that redirect Microsoft/Office names', $mapped.Count)
-        if ($blocked.Count -gt 0) {
+        if ($needed.Count -gt 0 -or $blocked.Count -gt 0) {
             $shown = [System.Collections.Generic.List[string]]::new()
+            foreach ($b in $needed) { if ($shown.Count -lt 15) { $shown.Add('blocked, needed by Office: ' + $b) } }
             foreach ($b in $blocked) { if ($shown.Count -lt 15) { $shown.Add('blocked: ' + $b) } }
             $this.Ctx.Report.AddExcerpt('hosts file (Microsoft-related entries, addresses removed)', $shown.ToArray())
-            $this.Note('NET.HOSTS.BLOCK', [Severity]::Fail, ([string]$blocked.Count + ' hosts-file entries null-route Microsoft/Office domains'), 'Privacy/telemetry "blocker" tools write these. If one covers an Office download host, Click-to-Run cannot fetch its files.', 'Remove or comment out those lines in the hosts file (an admin edit), then retry.')
+        }
+        if ($needed.Count -gt 0) {
+            $this.Note('NET.HOSTS.BLOCK', [Severity]::Fail, ([string]$needed.Count + ' hosts-file entries block servers Office needs'), 'Privacy or "blocker" tools write these lines. They stop Office from downloading its files, signing in, or Windows from getting repair files.', 'Let OfficeRescue turn those lines off (it keeps a copy of the file and leaves your other blocks alone), or remove them from the hosts file yourself.')
         }
         elseif ($mapped.Count -gt 0) {
             $this.Note('NET.HOSTS.MAP', [Severity]::Warn, ([string]$mapped.Count + ' hosts-file entries redirect Microsoft/Office names'), 'Unexpected redirects can send downloads to the wrong server.', 'Review the hosts file.')
+        }
+        if ($blocked.Count -gt 0) {
+            $this.Note('NET.HOSTS.PRIVACY', [Severity]::Info, ([string]$blocked.Count + ' hosts-file entries block other Microsoft services (usually telemetry)'), 'A privacy tool added them. They do not affect installing or repairing Office.', '')
         }
 
         # TLS 1.2 must not be switched off for the client side
@@ -3897,6 +4087,15 @@ class TempCheck : DiagCheck {
         $this.Fact('Win32 long paths enabled', ([RegUtil]::GetInt('HKLM', '64', 'SYSTEM\CurrentControlSet\Control\FileSystem', 'LongPathsEnabled', 0) -eq 1))
         $sysTemp = [EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'Temp')
         $this.Fact('Windows\Temp exists', [System.IO.Directory]::Exists($sysTemp))
+        # what "Free up disk space" would free; only for a full check, it reads a few folders for some seconds
+        if ($this.Ctx.Mode -eq 'Diagnose' -and $this.Ctx.IsAdmin) {
+            $this.Ctx.Freeable = [TempSweep]::Freeable()
+            $this.Fact('Temporary files OfficeRescue can clear', [Fmt]::Bytes([double]$this.Ctx.Freeable))
+            if (-not $this.Ctx.Report.Has('ENV.OTHERUSER')) {
+                $this.Ctx.Recycle = [TempSweep]::RecycleBytes()
+                if ($this.Ctx.Recycle -ge 0) { $this.Fact('Recycle Bin', [Fmt]::Bytes([double]$this.Ctx.Recycle)) }
+            }
+        }
     }
 }
 
@@ -4181,6 +4380,87 @@ class EventCheck : DiagCheck {
         return ([string]$events.Count + ' (latest ' + $this.Latest($events) + ')')
     }
 
+    # Disk events split by disk: @{ <disk number> = @{ Errors; Retries } }. Event 153 is a read or write that
+    # Windows had to retry (and that then worked); 7, 11, 15 and 51 are real errors. -1 collects the unknown.
+    static [hashtable] TallyDisks([int[]]$ids, [int[]]$disks) {
+        $t = @{}
+        for ($i = 0; $i -lt $ids.Length; $i++) {
+            $d = -1
+            if ($i -lt $disks.Length) { $d = [int]$disks[$i] }
+            if (-not $t.ContainsKey($d)) { $t[$d] = @{ Errors = 0; Retries = 0 } }
+            if ([int]$ids[$i] -eq 153) { $t[$d].Retries = [int]$t[$d].Retries + 1 }
+            else { $t[$d].Errors = [int]$t[$d].Errors + 1 }
+        }
+        return $t
+    }
+
+    # "Disk 1 (USB, SanDisk Ultra)" from the physical disks Windows lists now.
+    hidden [hashtable] DiskLabels() {
+        $labels = @{}
+        foreach ($d in [CimUtil]::Query('MSFT_PhysicalDisk', 'root\Microsoft\Windows\Storage')) {
+            $bus = ''
+            switch ([int]$d.BusType) {
+                7 { $bus = 'USB' }
+                12 { $bus = 'SD card' }
+                13 { $bus = 'memory card' }
+                17 { $bus = 'NVMe' }
+                11 { $bus = 'SATA' }
+            }
+            $name = ([string]$d.FriendlyName).Trim()
+            if ($bus.Length -gt 0) { $name = $bus + ', ' + $name }
+            $labels[[int]$d.DeviceId] = $name
+        }
+        return $labels
+    }
+
+    hidden [void] DiskFindings([object[]]$disk) {
+        $ids = [System.Collections.Generic.List[int]]::new()
+        $nums = [System.Collections.Generic.List[int]]::new()
+        foreach ($e in $disk) {
+            $ids.Add([int]$e.Id)
+            $nums.Add([DiskEvents]::DiskOf([DiskEvents]::DataOf($e), [string]$e.Message))
+        }
+        $tally = [EventCheck]::TallyDisks($ids.ToArray(), $nums.ToArray())
+        $sys = [DiskEvents]::SystemDisk()
+        $labels = $this.DiskLabels()
+        $sysErrors = 0
+        $sysRetries = 0
+        $otherCount = 0
+        $other = [System.Collections.Generic.List[string]]::new()
+        $parts = [System.Collections.Generic.List[string]]::new()
+        foreach ($k in @($tally.Keys | Sort-Object)) {
+            $n = [int]$k
+            $label = 'unknown disk'
+            if ($n -ge 0) {
+                $label = 'Disk ' + [string]$n
+                if ($labels.ContainsKey($n)) { $label = $label + ' (' + [string]$labels[$n] + ')' } else { $label = $label + ' (not connected now)' }
+                if ($n -eq $sys) { $label = $label + ' [Windows]' }
+            }
+            $parts.Add($label + ': ' + [string]$tally[$k].Errors + ' error(s), ' + [string]$tally[$k].Retries + ' retry(ies)')
+            if ([DiskEvents]::Counts($n, $sys)) {
+                $sysErrors += [int]$tally[$k].Errors
+                $sysRetries += [int]$tally[$k].Retries
+            }
+            else {
+                $otherCount += ([int]$tally[$k].Errors + [int]$tally[$k].Retries)
+                $other.Add($label)
+            }
+        }
+        if ($parts.Count -gt 0) { $this.Text('disk events by disk', $parts.ToArray()) }
+        if ($sysErrors -gt 0) {
+            $this.Note('EVT.DISKIO', [Severity]::Fail, ([string]$sysErrors + ' disk error event(s) on the drive Windows is on'), 'Windows had trouble reading or writing that drive (bad blocks, controller timeouts, paging errors). Freezes and installers that hang near the start are typical.', 'Back up your important files, then let OfficeRescue check the drive for errors. If errors keep coming, the drive (or its cable) needs replacing.')
+        }
+        elseif ($sysRetries -ge 10) {
+            $this.Note('EVT.DISKRETRY', [Severity]::Warn, ('Windows had to retry ' + [string]$sysRetries + ' reads or writes on the drive Windows is on'), 'Each retry worked, so nothing was lost. Many retries come from a drive or cable that is starting to fail, or from power saving on some fast (NVMe) drives. Look at the drive health in the facts below: "Healthy" makes a failing drive less likely.', 'Back up your important files. If the number keeps growing from one report to the next, check the drive for errors and with its maker''s tool.')
+        }
+        elseif ($sysRetries -gt 0) {
+            $this.Note('EVT.DISKRETRY', [Severity]::Info, ('Windows retried ' + [string]$sysRetries + ' read(s) or write(s) on the drive Windows is on'), 'A few retries that then worked are normal now and then.', '')
+        }
+        if ($otherCount -gt 0) {
+            $this.Note('EVT.DISKIO.OTHER', [Severity]::Info, ([string]$otherCount + ' disk event(s) on another drive: ' + ($other.ToArray() -join ', ')), 'They are about a USB stick, a memory card or a second drive, not the drive Windows and Office are on, so they do not affect Office. A stick pulled out without "Eject" causes these.', '')
+        }
+    }
+
     [void] Run() {
         $days = 30
         if ($this.Ctx.Deep) { $days = 90 }
@@ -4252,7 +4532,7 @@ class EventCheck : DiagCheck {
         }
         if ($disk.Count -gt 0) {
             $bad++
-            $this.Note('EVT.DISKIO', [Severity]::Fail, ([string]$disk.Count + ' disk I/O error or retry event(s)'), 'Windows had trouble reading or writing the drive (bad blocks, controller timeouts, paging errors). Freezes and installers that hang near the start are typical.', 'Back up the data, check the drive (SMART / manufacturer tool), consider replacing it.')
+            $this.DiskFindings($disk)
         }
         if ($ntfs.Count -gt 0) {
             $bad++
@@ -4397,7 +4677,7 @@ class Diagnoser {
         $r.Add([HypothesisRule]::new('H-HARDWARE',
                 'Possible hardware or resource trouble (disk, memory, heat, a slow drive). Old events in the log are only a hint, not proof that this is why the install fails.',
                 'Back up important files first if any disk, SMART, WHEA or blue-screen finding is present. Software cannot fix hardware faults: test RAM, check the drive, clean the fans. For a merely slow PC run the install with -Silent, close everything else and allow a few hours.',
-                [string[]]@('HW.DISK.HEALTH=50', 'HW.DISK.SMART=50', 'HW.DISK.SPEED=40', 'EVT.WHEA=30', 'EVT.DISKIO=25', 'EVT.BUGCHECK=20', 'PERF.DISK=20', 'PERF.MEM=20', 'HW.RAM.LOW=25', 'HW.DISK.HDD=15', 'HW.TEMP.HIGH=15', 'HW.VOLUME.DIRTY=20', 'EVT.NTFS=20', 'EVT.KERNELPOWER=8', 'PERF.CPU=10')))
+                [string[]]@('HW.DISK.HEALTH=50', 'HW.DISK.SMART=50', 'HW.DISK.SPEED=40', 'EVT.WHEA=30', 'EVT.DISKIO=25', 'EVT.DISKRETRY=10', 'EVT.BUGCHECK=20', 'PERF.DISK=20', 'PERF.MEM=20', 'HW.RAM.LOW=25', 'HW.DISK.HDD=15', 'HW.TEMP.HIGH=15', 'HW.VOLUME.DIRTY=20', 'EVT.NTFS=20', 'EVT.KERNELPOWER=8', 'PERF.CPU=10')))
         $r.Add([HypothesisRule]::new('H-BUSY',
                 'Windows Installer or Windows Update is busy, or a restart is pending',
                 'Do a real restart (not Shut down with Fast Startup), let Windows Update finish, then re-run.',
@@ -4454,21 +4734,47 @@ class Diagnoser {
         return $sorted
     }
 
-    # One plain sentence telling the technician what to do next.
-    [string] Recommend([object[]]$hyps) {
-        $blockers = $this.Ctx.Report.Blockers()
-        if ($blockers.Count -gt 0) {
-            return ('Fix the ' + [string]$blockers.Count + ' item(s) marked [blocks install] first (the report says how), then run -Mode Diagnose again. Installing now would most likely fail the same way.')
+    # 'healthy' (installed and nothing wrong with it that needs a reinstall), 'broken' (damaged or half
+    # removed) or 'none' (no trace of Office at all). Problems a repair can fix without a reinstall, such as a
+    # disabled service or an old update source, do not make an Office broken.
+    static [string] Health([OfficeState]$s, [Report]$rep) {
+        if (-not $s.HasOffice()) { return 'none' }
+        $fatal = @('OFFICE.ARP.BROKEN', 'OFFICE.C2R.CLIENT.MISSING', 'OFFICE.C2R.SVC.MISSING', 'OFFICE.MSI.ORPHAN', 'OFFICE.MIXED')
+        foreach ($f in $rep.Findings) {
+            if ([int]$f.Severity -ge 2 -and ($fatal -contains $f.Id)) { return 'broken' }
         }
+        if (-not $s.IsInstalled()) { return 'broken' }
+        if ($s.C2RProducts.Count -gt 0 -and ((-not $s.ClientExeExists) -or (-not $s.SvcExists))) { return 'broken' }
+        if ($s.C2RProducts.Count -eq 0 -and (-not $s.HasMsiOffice())) { return 'broken' }
+        return 'healthy'
+    }
+
+    [string] OfficeHealth() { return [Diagnoser]::Health($this.State, $this.Ctx.Report) }
+
+    # One plain sentence telling the person what to do next. $fixable: how many repairs OfficeRescue offers.
+    [string] Recommend([object[]]$hyps, [int]$fixable) {
         $hw = 0
         foreach ($h in $hyps) { if ($h.Id -eq 'H-HARDWARE') { $hw = [int]$h.Score } }
         $tail = ''
         if ($hw -ge 40) { $tail = ' Disk or hardware warnings are present: back up important files before doing anything heavy.' }
-        if ($this.State.HasOffice()) {
-            return ('Start the automatic fix (choose "Fix Office for me" in the window, or use -Mode Auto): it removes the leftover Office the official way, then installs the apps you chose.' + $tail)
+        $offer = ''
+        if ($fixable -gt 0) { $offer = ' OfficeRescue can fix ' + [string]$fixable + ' problem(s) for you: see "What OfficeRescue can fix" (in the window: tick them and press "Fix the ticked problems").' }
+        $blockers = $this.Ctx.Report.Blockers()
+        if ($blockers.Count -gt 0) {
+            return ('Fix the ' + [string]$blockers.Count + ' problem(s) marked [blocks install] first, then check this PC again. Installing now would most likely fail the same way.' + $offer + $tail)
         }
-        return ('Start the automatic fix (choose "Fix Office for me" in the window, or use -Mode Auto): no Office leftovers were found, so a clean install can start.' + $tail)
+        switch ($this.OfficeHealth()) {
+            'healthy' {
+                return ('Office is installed and looks healthy, so there is nothing to reinstall. If an Office app crashes or will not open, choose "Check and repair my Office" (or -Mode Verify).' + $offer + $tail)
+            }
+            'broken' {
+                return ('Office on this PC is damaged or half removed. Choose "Fix Office for me" (or -Mode Auto): it removes it the official way, then installs the apps you choose.' + $offer + $tail)
+            }
+        }
+        return ('No Office is installed. Choose "Fix Office for me" (or -Mode Auto) to install it.' + $offer + $tail)
     }
+
+    [string] Recommend([object[]]$hyps) { return $this.Recommend($hyps, 0) }
 }
 
 class SleepGuard {
@@ -5003,7 +5309,15 @@ class FailureAnalyzer {
             if ($i.Code -match '0x80070020|\(32\)') { $sharing = $true }
         }
 
-        $disk = @($ev.Events | Where-Object { $_.Kind -eq 'Disk' -or $_.Kind -eq 'FileSystem' })
+        $sysDisk = [DiskEvents]::SystemDisk()
+        $workDisk = -1
+        if ($this.WorkDir.Length -ge 2 -and $this.WorkDir[1] -eq [char]':') { $workDisk = [DiskEvents]::DiskOfDrive($this.WorkDir.Substring(0, 1)) }
+        $disk = [System.Collections.Generic.List[WatchEvent]]::new()
+        foreach ($w in $ev.Events) {
+            if ($w.Kind -eq 'FileSystem') { $disk.Add($w); continue }
+            if ($w.Kind -ne 'Disk') { continue }
+            if ([DiskEvents]::Counts($w.Disk, $sysDisk) -or ($workDisk -ge 0 -and $w.Disk -eq $workDisk)) { $disk.Add($w) }
+        }
         if ($disk.Count -gt 0) {
             $first = $disk[0].Line()
             $c = [Cause]::new('DISK.ERRORS', 3, 'Windows logged disk errors while this was running', ([string]$disk.Count + ' disk or file-system error event(s) appeared since the run started, for example: ' + $first + '. This points at the drive, its cable or its controller, not at the network or at Office.'), 'Back up your important files now. Run "chkdsk C: /scan" and check the drive health in the report (SMART). If the system drive is the faulty one, replace it; if only the work folder drive is faulty, choose another drive for the work folder.')
@@ -6236,6 +6550,1250 @@ class Verifier {
     }
 }
 
+# Repairs: the follow-up work a report used to only describe ("run DISM", "turn the service back on"),
+# done with Windows' own tools. Nothing here runs unless the person picked it (or, for the few quick and
+# harmless ones, started "Fix Office for me", which says so before it starts).
+
+class RepairInfo {
+    [string] $Id = ''
+    [string] $Title = ''
+    [string] $What = ''
+    [string] $Time = ''
+    [int] $Minutes = 1
+    [bool] $Restart = $false
+    [bool] $Internet = $false
+    # quick and harmless: "Fix Office for me" may do it on its way without asking again
+    [bool] $Quick = $false
+    [bool] $Ticked = $true
+    [string] $Caution = ''
+    # never on a work or school PC: the setting usually comes from the organisation
+    [bool] $NotOnManaged = $false
+    # finding ids that ask for this repair
+    [string[]] $For = @()
+    # filled when it is offered: the problems it answers, in words
+    [string] $Reason = ''
+
+    RepairInfo([string]$id, [string]$title, [string]$what, [string]$time, [int]$minutes) {
+        $this.Id = $id
+        $this.Title = $title
+        $this.What = $what
+        $this.Time = $time
+        $this.Minutes = $minutes
+    }
+
+    [RepairInfo] Copy() {
+        $c = [RepairInfo]::new($this.Id, $this.Title, $this.What, $this.Time, $this.Minutes)
+        $c.Restart = $this.Restart
+        $c.Internet = $this.Internet
+        $c.Quick = $this.Quick
+        $c.Ticked = $this.Ticked
+        $c.Caution = $this.Caution
+        $c.NotOnManaged = $this.NotOnManaged
+        $c.For = $this.For
+        $c.Reason = $this.Reason
+        return $c
+    }
+}
+
+class RepairCatalog {
+    # In the order they run: quick settings first, then the slow Windows repairs, Office's own repair last
+    # (it needs a healthy Windows underneath).
+    static [RepairInfo[]] All() {
+        $l = [System.Collections.Generic.List[RepairInfo]]::new()
+
+        $r = [RepairInfo]::new('SERVICES', 'Turn needed Windows services back on', 'Switches the Windows services that installers and Office need (Windows Installer, Cryptographic Services, Task Scheduler, WMI and the Office Click-to-Run service) back on if they were turned off. Nothing else is changed.', 'a few seconds', 1)
+        $r.Quick = $true
+        $r.For = @('SVC.MSI.DISABLED', 'SVC.CRYPT.DISABLED', 'SVC.WMI.DISABLED', 'SVC.SCHEDULE', 'OFFICE.C2R.SVC')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('TEMPDIR', 'Recreate the missing TEMP folder', 'Creates the folder for temporary files again. Installers cannot work without it.', 'a few seconds', 1)
+        $r.Quick = $true
+        $r.For = @('FS.TEMP')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('CLOCK', 'Set the clock from the internet', 'Turns on the Windows Time service and sets the clock from Microsoft''s time server. Downloads fail with certificate errors when the clock is wrong.', 'under a minute', 1)
+        $r.Quick = $true
+        $r.Internet = $true
+        $r.For = @('NET.CLOCK')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('DNS', 'Clear the network name cache', 'Clears the list of website addresses Windows remembers (the DNS cache), so it looks them up again. It is harmless.', 'a few seconds', 1)
+        $r.Quick = $true
+        $r.For = @('NET.DNS')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('PROXY', 'Remove a system proxy that does not work', 'Windows sends downloads through a proxy server that does not answer. This switches that system setting back to a direct connection. Your browser settings are not changed.', 'a few seconds', 1)
+        $r.Quick = $true
+        $r.NotOnManaged = $true
+        $r.For = @('NET.PROXY.DEAD')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('HOSTS', 'Unblock the servers Office needs in the hosts file', 'Turns off the lines in the Windows hosts file that block Microsoft''s download and sign-in servers. Lines that block other things (for example telemetry) stay. A copy of the file is saved first.', 'a few seconds', 1)
+        $r.For = @('NET.HOSTS.BLOCK')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('TLS12', 'Turn TLS 1.2 back on', 'Microsoft''s download servers need TLS 1.2, a security setting that is switched off on this PC. This turns it back on. A copy of the setting is saved first.', 'a few seconds', 1)
+        $r.Restart = $true
+        $r.NotOnManaged = $true
+        $r.For = @('NET.TLS12')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('MSIPOLICY', 'Remove the block on Windows Installer', 'A setting (DisableMSI) stops Windows Installer from installing programs. This removes it. A copy is saved first.', 'a few seconds', 1)
+        $r.NotOnManaged = $true
+        $r.For = @('SEC.POLICY.DISABLEMSI')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('UPDATESOURCE', 'Point Office back to Microsoft for updates', 'Office is told to get its files from a folder that no longer exists. This removes that setting, so Office uses Microsoft''s servers again.', 'a few seconds', 1)
+        $r.Quick = $true
+        $r.For = @('OFFICE.UPDATEURL', 'OFFICE.POLICY.UPDATEPATH')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('PAGEFILE', 'Let Windows manage the page file again', 'The page file (extra memory Windows keeps on the disk) is switched off. This lets Windows manage it again, as it does by default.', 'a few seconds', 1)
+        $r.Restart = $true
+        $r.For = @('HW.PAGEFILE.NONE')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('SPACE', 'Free up disk space', 'Deletes temporary files, old Windows Update downloads and the update-sharing cache. Your documents, photos and programs are not touched.', '1 to 5 minutes', 5)
+        $r.For = @('HW.DISK.LOW', 'FS.TEMP.SPACE', 'LOG.HR.80070070')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('RECYCLE', 'Empty the Recycle Bin', 'Deletes the files in the Recycle Bin for good. Only tick this if you are sure you will not need them again.', 'a few seconds', 1)
+        $r.Ticked = $false
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('WMI', 'Repair the Windows management database (WMI)', 'Windows keeps information about the PC in a database that is damaged here. Windows'' own tool (winmgmt) checks it and rebuilds what is broken.', '1 to 3 minutes', 3)
+        $r.Restart = $true
+        $r.For = @('INT.WMI', 'SVC.WMI')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('DRIVE', 'Check the drive for errors', 'Windows'' own disk check (chkdsk) looks for file-system errors while Windows keeps running. Errors it cannot fix right away are fixed during the next restart.', '2 to 15 minutes', 15)
+        $r.Caution = 'Back up important files first. If the next start of Windows shows a disk check, let it finish: do not turn the PC off.'
+        $r.For = @('EVT.DISKIO', 'EVT.DISKRETRY', 'EVT.NTFS', 'HW.VOLUME.DIRTY')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('WINHEALTH', 'Repair Windows system files', 'Runs Windows'' own repair tools: DISM fixes the store of Windows files (it downloads good copies from Microsoft), then System File Checker (sfc) replaces damaged system files.', '15 to 45 minutes', 45)
+        $r.Restart = $true
+        $r.Internet = $true
+        $r.Caution = 'It can stay at the same percentage for a long time. That is normal: do not turn the PC off.'
+        $r.For = @('INT.DISM', 'INT.SFC', 'SVC.MSI.MISSING')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('OFFICEQUICK', 'Quick Repair of Office', 'Microsoft''s own Office repair: it finds and replaces damaged Office files on this PC, without the internet. Office apps that are open are closed first.', '5 to 15 minutes', 15)
+        $r.For = @('OFFICE.C2R.LASTFAIL', 'EVT.OFFICECRASH')
+        $l.Add($r)
+
+        $r = [RepairInfo]::new('OFFICEONLINE', 'Online Repair of Office', 'Microsoft''s full Office repair: it downloads Office again and reinstalls it, keeping your licence. Use it when Quick Repair did not help. Office apps that are open are closed first.', '30 to 90 minutes', 90)
+        $r.Internet = $true
+        $r.Ticked = $false
+        $r.Caution = 'It downloads about 3 GB. You may have to sign in to Office again afterwards.'
+        $l.Add($r)
+
+        return $l.ToArray()
+    }
+
+    static [string[]] Ids() {
+        $ids = [System.Collections.Generic.List[string]]::new()
+        foreach ($r in [RepairCatalog]::All()) { $ids.Add($r.Id) }
+        return $ids.ToArray()
+    }
+
+    static [RepairInfo] Find([string]$id) {
+        foreach ($r in [RepairCatalog]::All()) { if ($r.Id -ieq ([string]$id).Trim()) { return $r } }
+        return $null
+    }
+
+    # The ids in "SPACE, winhealth,,DNS" in catalog order, each once. Unknown names land in $unknown.
+    static [string[]] Parse([string]$text, [System.Collections.Generic.List[string]]$unknown) {
+        $want = [System.Collections.Generic.List[string]]::new()
+        foreach ($part in ([string]$text).Split([char[]]@(',', ';', ' '), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $r = [RepairCatalog]::Find($part)
+            if ($null -eq $r) { if ($null -ne $unknown) { $unknown.Add($part.Trim()) } }
+            elseif (-not $want.Contains($r.Id)) { $want.Add($r.Id) }
+        }
+        $ordered = [System.Collections.Generic.List[string]]::new()
+        foreach ($id in [RepairCatalog]::Ids()) { if ($want.Contains($id)) { $ordered.Add($id) } }
+        # Online Repair does everything Quick Repair does, so both at once means Online only
+        if ($ordered.Contains('OFFICEONLINE') -and $ordered.Contains('OFFICEQUICK')) { [void]$ordered.Remove('OFFICEQUICK') }
+        return $ordered.ToArray()
+    }
+
+    # A work or school PC: joined to a domain or to Microsoft Entra ID (Azure AD).
+    static [bool] IsManaged() {
+        $cs = [CimUtil]::First('Win32_ComputerSystem')
+        if ($null -ne $cs -and [bool]$cs.PartOfDomain) { return $true }
+        $joins = [RegUtil]::SubKeyNames('HKLM', '64', 'SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo')
+        return ($joins.Length -gt 0)
+    }
+
+    # The repairs that answer the findings of a check. $office describes the Office on the PC
+    # ('c2r' = Click-to-Run Office whose own repair tool is there, '' = none or damaged), $mode the run.
+    static [RepairInfo[]] Offers([object[]]$findings, [string]$office, [string]$mode, [bool]$managed, [long]$freeable, [long]$recycle) {
+        $out = [System.Collections.Generic.List[RepairInfo]]::new()
+        foreach ($base in [RepairCatalog]::All()) {
+            if ($base.NotOnManaged -and $managed) { continue }
+            $why = [System.Collections.Generic.List[string]]::new()
+            $hit = [System.Collections.Generic.List[string]]::new()
+            foreach ($f in $findings) {
+                if ($null -eq $f) { continue }
+                if ([int]$f.Severity -lt 2) { continue }
+                if ($base.For -contains [string]$f.Id) {
+                    if (-not $hit.Contains([string]$f.Id)) { $hit.Add([string]$f.Id) }
+                    if (-not $why.Contains([string]$f.Title)) { $why.Add([string]$f.Title) }
+                }
+            }
+            $r = $base.Copy()
+            $offer = ($why.Count -gt 0)
+            switch ($r.Id) {
+                'DRIVE' {
+                    # reads Windows had to repeat are often the cable or a USB device, not the file system
+                    if ($offer -and $hit.Count -eq 1 -and $hit[0] -eq 'EVT.DISKRETRY') {
+                        $r.Ticked = $false
+                        $why[0] = 'Optional: ' + $why[0]
+                    }
+                }
+                'SPACE' {
+                    if ((-not $offer) -and $freeable -ge 1073741824) {
+                        $offer = $true
+                        $r.Ticked = $false
+                        $why.Add('Optional: ' + [Fmt]::Bytes([double]$freeable) + ' of temporary files can be cleared')
+                    }
+                    if ($freeable -gt 0) { $r.What = $r.What + ' About ' + [Fmt]::Bytes([double]$freeable) + ' can be freed.' }
+                }
+                'RECYCLE' {
+                    $offer = ($recycle -ge 104857600)
+                    if ($offer) {
+                        $why.Add('The Recycle Bin holds ' + [Fmt]::Bytes([double]$recycle))
+                        $r.What = $r.What + ' It holds ' + [Fmt]::Bytes([double]$recycle) + '.'
+                    }
+                }
+                'OFFICEQUICK' {
+                    if ($office -ne 'c2r') { $offer = $false }
+                    elseif ($mode -eq 'Verify' -and -not $offer) {
+                        $offer = $true
+                        $r.Ticked = $false
+                        $why.Add('Optional: for an Office app that crashes, freezes or will not open')
+                    }
+                }
+                'OFFICEONLINE' {
+                    $quickOffered = $false
+                    foreach ($x in $out) { if ($x.Id -eq 'OFFICEQUICK') { $quickOffered = $true } }
+                    $offer = (($office -eq 'c2r') -and (($mode -eq 'Verify') -or $quickOffered))
+                    if ($offer) { $why.Add('If Quick Repair does not help') }
+                }
+            }
+            if (-not $offer) { continue }
+            $r.Reason = ($why.ToArray() -join '; ')
+            $out.Add($r)
+        }
+        return $out.ToArray()
+    }
+
+    # Shows the offers: one event each for the window, a ticked list for the console.
+    static [void] Publish([Ctx]$ctx, [RepairInfo[]]$offers) {
+        if ($offers.Length -eq 0) { return }
+        [Ui]::Line('', '')
+        [Ui]::Step('What OfficeRescue can fix for you')
+        $ids = [System.Collections.Generic.List[string]]::new()
+        foreach ($o in $offers) {
+            [EventBus]::Emit('offer', @{ id = $o.Id; title = $o.Title; what = $o.What; time = $o.Time; minutes = $o.Minutes; restart = $o.Restart; internet = $o.Internet; ticked = $o.Ticked; caution = $o.Caution; reason = $ctx.Redactor.RedactText($o.Reason) })
+            $mark = '[ ]'
+            if ($o.Ticked) { $mark = '[x]'; $ids.Add($o.Id) }
+            [Ui]::Info($mark + ' ' + $o.Id + '  ' + $o.Title + ' (' + $o.Time + ')')
+            if ($o.Reason) { [Ui]::Info('      for: ' + $o.Reason) }
+        }
+        if ($ids.Count -gt 0) { [Ui]::Info('To fix the ticked ones: .\OfficeRescue.ps1 -Mode Repair -Fix ' + ($ids.ToArray() -join ',')) }
+    }
+
+    # Plain lines for a confirmation or a report: what will happen, how long, what to know first.
+    static [string[]] Describe([RepairInfo[]]$list) {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $n = 1
+        $minutes = 0
+        $restart = $false
+        $internet = $false
+        foreach ($r in $list) {
+            $lines.Add('  ' + [string]$n + '. ' + $r.Title + ' (' + $r.Time + ')')
+            $n++
+            $minutes += $r.Minutes
+            if ($r.Restart) { $restart = $true }
+            if ($r.Internet) { $internet = $true }
+        }
+        $lines.Add('')
+        if ($minutes -le 2) { $lines.Add('This takes about a minute.') }
+        else { $lines.Add('This takes up to about ' + [string]$minutes + ' minutes, sometimes longer on a slow PC.') }
+        if ($restart) { $lines.Add('Windows may need a restart at the end to finish. Nothing restarts by itself: you choose when.') }
+        if ($internet) { $lines.Add('Keep the internet connected.') }
+        foreach ($r in $list) { if ($r.Caution) { $lines.Add($r.Title + ': ' + $r.Caution) } }
+        return $lines.ToArray()
+    }
+}
+
+class RepairOutcome {
+    [string] $Id = ''
+    [string] $Title = ''
+    # fixed | clean (nothing needed fixing) | scheduled (finishes at the next restart) | partial | failed | skipped
+    [string] $State = 'failed'
+    [string] $Message = ''
+    [bool] $Restart = $false
+
+    RepairOutcome([RepairInfo]$info) {
+        $this.Id = $info.Id
+        $this.Title = $info.Title
+    }
+
+    [RepairOutcome] Set([string]$state, [string]$message) {
+        $this.State = $state
+        $this.Message = $message
+        return $this
+    }
+
+    [bool] Good() { return (@('fixed', 'clean', 'scheduled') -contains $this.State) }
+
+    # The state of the window's step row.
+    [string] StepState() {
+        switch ($this.State) {
+            'fixed' { return 'ok' }
+            'clean' { return 'ok' }
+            'scheduled' { return 'ok' }
+            'partial' { return 'warn' }
+            'skipped' { return 'skip' }
+        }
+        return 'fail'
+    }
+}
+
+# Runs a console tool while it works: the last lines it printed, the last percentage it showed and a progress
+# event every few seconds, so the window can say how far a 30-minute repair has got.
+class LiveRun {
+    [bool] $Started = $false
+    [bool] $TimedOut = $false
+    [bool] $Cancelled = $false
+    [int] $ExitCode = -1
+    [double] $Percent = -1
+    [string] $Error = ''
+    [System.Collections.Generic.List[string]] $Lines
+
+    LiveRun() { $this.Lines = [System.Collections.Generic.List[string]]::new() }
+
+    # The last percentage in a line of tool output ("62.3%", "Total: 8%", "45 % complete"), or -1.
+    static [double] PercentIn([string]$line) {
+        $ms = [regex]::Matches([string]$line, '(\d{1,3}(?:[\.,]\d+)?)\s?%')
+        if ($ms.Count -eq 0) { return -1 }
+        $v = 0.0
+        $txt = $ms[$ms.Count - 1].Groups[1].Value.Replace(',', '.')
+        if (-not [double]::TryParse($txt, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return -1 }
+        if ($v -lt 0 -or $v -gt 100) { return -1 }
+        return $v
+    }
+
+    hidden [void] Take([string]$line) {
+        $t = ([string]$line).Replace([string][char]0, '').Trim()
+        if ($t.Length -eq 0) { return }
+        $p = [LiveRun]::PercentIn($t)
+        if ($p -ge 0) { $this.Percent = $p; return }
+        $this.Lines.Add($t)
+        if ($this.Lines.Count -gt 200) { $this.Lines.RemoveRange(0, 50) }
+    }
+
+    [string] Text() { return ($this.Lines.ToArray() -join [Environment]::NewLine) }
+
+    # $cancellable: whether a Stop may end the tool half way. Windows' repair tools are left to finish.
+    [void] Run([Ctx]$ctx, [string]$file, [string[]]$argv, [int]$timeoutMinutes, [string]$label, [System.Text.Encoding]$encoding, [bool]$cancellable) {
+        $p = $null
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $file
+            $psi.Arguments = [NativeProc]::JoinArgs($argv)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.RedirectStandardInput = $true
+            if ($null -ne $encoding) { $psi.StandardOutputEncoding = $encoding }
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $this.Started = $true
+            try { $p.StandardInput.Close() } catch { }
+            $out = $p.StandardOutput.ReadLineAsync()
+            $err = $p.StandardError.ReadLineAsync()
+            $lastNote = -10.0
+            $stopNoted = $false
+            while ($true) {
+                $got = $false
+                if ($null -ne $out -and $out.IsCompleted) {
+                    $line = $null
+                    if (-not $out.IsFaulted) { $line = $out.Result }
+                    if ($null -eq $line) { $out = $null } else { $this.Take($line); $out = $p.StandardOutput.ReadLineAsync(); $got = $true }
+                }
+                if ($null -ne $err -and $err.IsCompleted) {
+                    $line = $null
+                    if (-not $err.IsFaulted) { $line = $err.Result }
+                    if ($null -eq $line) { $err = $null } else { $this.Take($line); $err = $p.StandardError.ReadLineAsync(); $got = $true }
+                }
+                if ($null -eq $out -and $null -eq $err) { break }
+                $secs = $sw.Elapsed.TotalSeconds
+                if ($secs -gt ($timeoutMinutes * 60)) {
+                    $this.TimedOut = $true
+                    try { $p.Kill() } catch { }
+                    break
+                }
+                if ($ctx.Cancelled()) {
+                    if ($cancellable) {
+                        $this.Cancelled = $true
+                        try { $p.Kill() } catch { }
+                        break
+                    }
+                    if (-not $stopNoted) {
+                        $stopNoted = $true
+                        [Ui]::Warn('Stop was pressed: ' + $label + ' is left to finish (stopping it half way could damage Windows), then nothing else runs.')
+                    }
+                }
+                if ($secs - $lastNote -ge 3) {
+                    $lastNote = $secs
+                    $text = $label + ': working, ' + [Fmt]::Dur($secs)
+                    if ($this.Percent -ge 0) { $text = $label + ': ' + [string][Math]::Round($this.Percent, 0) + '%, ' + [Fmt]::Dur($secs) }
+                    [EventBus]::Emit('progress', @{ text = $text; done = [Math]::Max(0, [Math]::Round($this.Percent, 0)); total = 100 })
+                    [Ui]::Progress($text)
+                }
+                if (-not $got) { Start-Sleep -Milliseconds 250 }
+            }
+            [void]$p.WaitForExit(15000)
+            if ($p.HasExited) { $this.ExitCode = $p.ExitCode }
+        }
+        catch { $this.Error = $_.Exception.Message }
+        finally {
+            [Ui]::EndProgress()
+            if ($null -ne $p) { $p.Dispose() }
+        }
+    }
+}
+
+class SweepResult {
+    [long] $Bytes = 0
+    [int] $Files = 0
+    [int] $Skipped = 0
+    [bool] $Partial = $false
+}
+
+# Measures, or deletes, old files below one folder. It never follows a junction or a symbolic link, never
+# leaves the folder it was given, and stops at its limits.
+class TempSweep {
+    static [SweepResult] Walk([string]$root, [double]$minAgeHours, [bool]$delete, [int]$maxFiles, [int]$maxSeconds) {
+        $res = [SweepResult]::new()
+        if ([string]::IsNullOrWhiteSpace($root) -or -not [System.IO.Directory]::Exists($root)) { return $res }
+        if ([FsClean]::IsReparse($root)) { return $res }
+        $cut = [datetime]::UtcNow.AddHours(-$minAgeHours)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $stack = [System.Collections.Generic.Stack[string]]::new()
+        $dirs = [System.Collections.Generic.List[string]]::new()
+        # when each folder was last changed before the sweep (deleting files inside changes it)
+        $stamps = [System.Collections.Generic.List[datetime]]::new()
+        $stack.Push($root)
+        while ($stack.Count -gt 0) {
+            if ($res.Files + $res.Skipped -ge $maxFiles -or $sw.Elapsed.TotalSeconds -ge $maxSeconds) { $res.Partial = $true; break }
+            $dir = $stack.Pop()
+            $files = @()
+            $subs = @()
+            try { $files = @([System.IO.Directory]::GetFiles($dir)) } catch { $res.Skipped++ }
+            try { $subs = @([System.IO.Directory]::GetDirectories($dir)) } catch { }
+            foreach ($f in $files) {
+                if ($res.Files + $res.Skipped -ge $maxFiles) { $res.Partial = $true; break }
+                try {
+                    $fi = [System.IO.FileInfo]::new($f)
+                    if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    if ($fi.LastWriteTimeUtc -gt $cut) { continue }
+                    $len = [long]$fi.Length
+                    if ($delete) {
+                        if (($fi.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $fi.Attributes = [System.IO.FileAttributes]::Normal }
+                        $fi.Delete()
+                    }
+                    $res.Bytes += $len
+                    $res.Files++
+                }
+                catch { $res.Skipped++ }
+            }
+            if ($res.Partial) { break }
+            foreach ($s in $subs) {
+                if ([FsClean]::IsReparse($s)) { continue }
+                $stack.Push($s)
+                $dirs.Add($s)
+                $when = [datetime]::UtcNow
+                try { $when = [System.IO.Directory]::GetLastWriteTimeUtc($s) } catch { }
+                $stamps.Add($when)
+            }
+        }
+        if ($delete) {
+            # empty folders left behind go too, deepest first; the root itself stays
+            for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
+                if ($stamps[$i] -gt $cut) { continue }
+                try {
+                    if (@([System.IO.Directory]::GetFileSystemEntries($dirs[$i])).Count -eq 0) { [System.IO.Directory]::Delete($dirs[$i], $false) }
+                }
+                catch { }
+            }
+        }
+        return $res
+    }
+
+    # The folders "Free up disk space" works on: (folder, minimum age in hours) pairs.
+    static [object[]] Places() {
+        $l = [System.Collections.Generic.List[object]]::new()
+        $l.Add(@([System.IO.Path]::GetTempPath(), 48.0))
+        $win = [EnvUtil]::Get('SystemRoot')
+        if ($win) {
+            # a week, so the logs of a recent failed install stay for the next diagnosis
+            $l.Add(@([EnvUtil]::Join($win, 'Temp'), 168.0))
+            $l.Add(@([EnvUtil]::Join($win, 'SoftwareDistribution\Download'), 0.0))
+            $l.Add(@([EnvUtil]::Join($win, 'ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache'), 0.0))
+        }
+        return $l.ToArray()
+    }
+
+    # What "Free up disk space" would free, measured within a few seconds.
+    static [long] Freeable() {
+        $total = [long]0
+        foreach ($pl in [TempSweep]::Places()) {
+            $r = [TempSweep]::Walk([string]$pl[0], [double]$pl[1], $false, 200000, 4)
+            $total += $r.Bytes
+        }
+        return $total
+    }
+
+    # Size of the Recycle Bin of the account OfficeRescue runs as, or -1.
+    static [long] RecycleBytes() {
+        $sum = [long]-1
+        try {
+            $shell = New-Object -ComObject Shell.Application
+            $bin = $shell.Namespace(10)
+            if ($null -ne $bin) {
+                $sum = 0
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                foreach ($it in $bin.Items()) {
+                    try { $sum += [long]$it.Size } catch { }
+                    if ($sw.Elapsed.TotalSeconds -gt 5) { break }
+                }
+            }
+        }
+        catch { $sum = -1 }
+        return $sum
+    }
+}
+
+# Where a repair keeps the copy of what it changes: the protected work folder, or the reports folder when
+# no work folder could be made.
+class RepairBackup {
+    static [string] Dir([Ctx]$ctx) {
+        $base = $ctx.WorkDir
+        if ([string]::IsNullOrEmpty($base) -or $ctx.WorkProblem) { $base = $ctx.OutDir }
+        if ([string]::IsNullOrEmpty($base)) { $base = [System.IO.Path]::GetTempPath() }
+        return [FsUtil]::EnsureDir([EnvUtil]::Join($base, ('backup-' + $ctx.Stamp)))
+    }
+
+    # reg.exe export of one key below HKLM; returns the file, or '' when it failed.
+    static [string] Key([Ctx]$ctx, [string]$subKey, [string]$name) {
+        try {
+            $file = [EnvUtil]::Join([RepairBackup]::Dir($ctx), ($name + '.reg'))
+            $r = [NativeProc]::Run([NativeProc]::Sys32('reg.exe'), @('export', ('HKLM\' + $subKey), $file, '/y', '/reg:64'), 60)
+            if ($r.Ok() -and [System.IO.File]::Exists($file)) { $ctx.Log.Info('saved a copy of HKLM\' + $subKey + ' to ' + $file); return $file }
+            $ctx.Log.Warn('copy of HKLM\' + $subKey + ' failed: ' + $r.Combined())
+        }
+        catch { $ctx.Log.Warn('copy of HKLM\' + $subKey + ' failed: ' + $_.Exception.Message) }
+        return ''
+    }
+}
+
+# Remembers, across a restart, what the person should do next ("Fix Office for me"), so the window can say
+# so when it is opened again. One small text file in the work folder.
+class ResumeNote {
+    static [string] Path([string]$workDir) {
+        if ([string]::IsNullOrEmpty($workDir)) { return '' }
+        return [EnvUtil]::Join($workDir, 'next-step.txt')
+    }
+
+    static [void] Write([string]$workDir, [string]$action, [string]$why) {
+        $p = [ResumeNote]::Path($workDir)
+        if ($p.Length -eq 0) { return }
+        try {
+            $text = [datetime]::UtcNow.ToString('o') + [Environment]::NewLine + $action + [Environment]::NewLine + ([string]$why).Replace([Environment]::NewLine, ' ')
+            [System.IO.File]::WriteAllText($p, $text, [System.Text.UTF8Encoding]::new($false))
+        }
+        catch { }
+    }
+
+    # @{ Action; Why } when a note younger than three days exists, else $null.
+    static [hashtable] Read([string]$workDir) {
+        $p = [ResumeNote]::Path($workDir)
+        if ($p.Length -eq 0 -or -not [System.IO.File]::Exists($p)) { return $null }
+        try {
+            $lines = [System.IO.File]::ReadAllLines($p)
+            if ($lines.Length -lt 2) { return $null }
+            $when = [datetime]::MinValue
+            if (-not [datetime]::TryParse($lines[0], [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)) { return $null }
+            if (([datetime]::UtcNow - $when.ToUniversalTime()).TotalDays -gt 3) { return $null }
+            $why = ''
+            if ($lines.Length -ge 3) { $why = $lines[2] }
+            return @{ Action = $lines[1].Trim(); Why = $why; When = $when.ToUniversalTime() }
+        }
+        catch { return $null }
+        return $null   # not reached; keeps every code path returning
+    }
+
+    # Whether Windows has started again since a moment (UTC). When that cannot be told, it is assumed.
+    static [bool] RestartedSince([datetime]$whenUtc) {
+        $os = [CimUtil]::First('Win32_OperatingSystem')
+        if ($null -eq $os -or $null -eq $os.LastBootUpTime) { return $true }
+        try { return (([datetime]$os.LastBootUpTime).ToUniversalTime() -gt $whenUtc) } catch { return $true }
+        return $true   # not reached; keeps every code path returning
+    }
+
+    static [void] Clear([string]$workDir) {
+        $p = [ResumeNote]::Path($workDir)
+        try { if ($p.Length -gt 0 -and [System.IO.File]::Exists($p)) { [System.IO.File]::Delete($p) } } catch { }
+    }
+}
+
+class Repairer {
+    [Ctx] $Ctx
+    [bool] $Managed = $false
+    [System.Collections.Generic.List[RepairOutcome]] $Done
+
+    Repairer([Ctx]$ctx) {
+        $this.Ctx = $ctx
+        $this.Done = [System.Collections.Generic.List[RepairOutcome]]::new()
+        try { $this.Managed = [RepairCatalog]::IsManaged() } catch { $this.Managed = $false }
+    }
+
+    hidden [void] Say([string]$line) {
+        [Ui]::Info($line)
+        $this.Ctx.Log.Info($line)
+    }
+
+    # Runs the repairs in catalog order. Each one is a step of its own in the window.
+    [RepairOutcome[]] Run([string[]]$ids) {
+        $c = $this.Ctx
+        $stopped = $false
+        foreach ($id in $ids) {
+            $info = [RepairCatalog]::Find($id)
+            if ($null -eq $info) { continue }
+            $phase = 'fix-' + $info.Id.ToLowerInvariant()
+            $o = [RepairOutcome]::new($info)
+            if ($stopped -or $c.Cancelled()) {
+                $stopped = $true
+                [void]$o.Set('skipped', 'Not run: Stop was pressed.')
+            }
+            elseif ($info.NotOnManaged -and $this.Managed) {
+                [void]$o.Set('skipped', 'Not changed: this is a work or school PC, where this setting usually comes from the organisation. Ask your IT team.')
+            }
+            else {
+                [EventBus]::Phase($phase, 'start', $info.Time)
+                [Ui]::Step($info.Title)
+                try {
+                    if ($c.DryRun) { [void]$o.Set('skipped', 'Preview only: nothing was changed.'); [Ui]::Info('[dry-run] would run: ' + $info.Title) }
+                    else { $o = $this.RunOne($info) }
+                }
+                catch { [void]$o.Set('failed', ('It stopped with an error: ' + $_.Exception.Message)) }
+            }
+            if ($o.Good()) { [Ui]::Ok($info.Title + ': ' + $o.Message) }
+            elseif ($o.State -eq 'skipped') { [Ui]::Info($info.Title + ': ' + $o.Message) }
+            else { [Ui]::Warn($info.Title + ': ' + $o.Message) }
+            $c.Log.Info('repair ' + $info.Id + ': ' + $o.State + ' - ' + $o.Message)
+            [EventBus]::Phase($phase, $o.StepState(), $o.Message)
+            [EventBus]::Emit('fixed', @{ id = $o.Id; title = $o.Title; state = $o.State; message = $o.Message; restart = $o.Restart })
+            $this.Done.Add($o)
+        }
+        return $this.Done.ToArray()
+    }
+
+    hidden [RepairOutcome] RunOne([RepairInfo]$info) {
+        switch ($info.Id) {
+            'SERVICES' { return $this.Services($info) }
+            'TEMPDIR' { return $this.TempDir($info) }
+            'CLOCK' { return $this.Clock($info) }
+            'DNS' { return $this.Dns($info) }
+            'PROXY' { return $this.Proxy($info) }
+            'HOSTS' { return $this.Hosts($info) }
+            'TLS12' { return $this.Tls12($info) }
+            'MSIPOLICY' { return $this.MsiPolicy($info) }
+            'UPDATESOURCE' { return $this.UpdateSource($info) }
+            'PAGEFILE' { return $this.PageFile($info) }
+            'SPACE' { return $this.Space($info) }
+            'RECYCLE' { return $this.Recycle($info) }
+            'WMI' { return $this.Wmi($info) }
+            'DRIVE' { return $this.Drive($info) }
+            'WINHEALTH' { return $this.WinHealth($info) }
+            'OFFICEQUICK' { return $this.OfficeRepair($info, 'QuickRepair', 45) }
+            'OFFICEONLINE' { return $this.OfficeRepair($info, 'FullRepair', 150) }
+        }
+        return ([RepairOutcome]::new($info)).Set('failed', 'OfficeRescue does not know this repair.')
+    }
+
+    # services
+
+    hidden [object] Service([string]$name) { return [CimUtil]::First('Win32_Service', '', ("Name='" + $name + "'")) }
+
+    # Turns a disabled service back on. $start: demand (Manual) or auto (Automatic). Returns '' or the problem.
+    hidden [string] Enable([string]$name, [string]$start, [bool]$run) {
+        $svc = $this.Service($name)
+        if ($null -eq $svc) { return '' }
+        if ([string]$svc.StartMode -eq 'Disabled') {
+            if (([RepairBackup]::Key($this.Ctx, ('SYSTEM\CurrentControlSet\Services\' + $name), ('service-' + $name))).Length -eq 0) {
+                return 'a copy of its settings could not be saved first, so it was not changed'
+            }
+            $r = [NativeProc]::Run([NativeProc]::Sys32('sc.exe'), @('config', $name, 'start=', $start), 30)
+            if (-not $r.Ok()) {
+                # some services refuse sc.exe even for an administrator; their registry value still works
+                $value = 3
+                if ($start -eq 'auto') { $value = 2 }
+                try {
+                    $base = [RegEdit]::OpenBase('64')
+                    try {
+                        $k = $base.OpenSubKey(('SYSTEM\CurrentControlSet\Services\' + $name), $true)
+                        if ($null -eq $k) { return ('its settings could not be opened (' + [Fmt]::Trunc($r.Combined(), 80) + ')') }
+                        try { $k.SetValue('Start', $value, [Microsoft.Win32.RegistryValueKind]::DWord) } finally { $k.Dispose() }
+                    }
+                    finally { $base.Dispose() }
+                }
+                catch { return ('Windows refused the change: ' + $_.Exception.Message) }
+            }
+            $this.Ctx.Log.Info('service ' + $name + ' start type set to ' + $start)
+        }
+        if ($run) {
+            $now = $this.Service($name)
+            if ($null -ne $now -and [string]$now.State -ne 'Running') {
+                try { Start-Service -Name $name -ErrorAction Stop } catch { return ('it is switched on, but it did not start yet (a restart starts it): ' + $_.Exception.Message) }
+            }
+        }
+        return ''
+    }
+
+    hidden [RepairOutcome] Services([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $targets = @(
+            @('msiserver', 'demand', $false, 'Windows Installer'),
+            @('CryptSvc', 'auto', $true, 'Cryptographic Services'),
+            @('Winmgmt', 'auto', $true, 'Windows Management Instrumentation'),
+            @('Schedule', 'auto', $true, 'Task Scheduler'),
+            @('ClickToRunSvc', 'auto', $true, 'Office Click-to-Run')
+        )
+        $fixed = [System.Collections.Generic.List[string]]::new()
+        $bad = [System.Collections.Generic.List[string]]::new()
+        foreach ($t in $targets) {
+            $svc = $this.Service([string]$t[0])
+            if ($null -eq $svc) { continue }
+            $was = [string]$svc.StartMode
+            $problem = $this.Enable([string]$t[0], [string]$t[1], [bool]$t[2])
+            if ($problem.Length -gt 0) { $bad.Add([string]$t[3] + ': ' + $problem) }
+            elseif ($was -eq 'Disabled') { $fixed.Add([string]$t[3]) }
+        }
+        if ($bad.Count -gt 0) {
+            $state = 'failed'
+            if ($fixed.Count -gt 0) { $state = 'partial' }
+            return $o.Set($state, ('Could not turn on: ' + ($bad.ToArray() -join '; ')))
+        }
+        if ($fixed.Count -eq 0) { return $o.Set('clean', 'All of them were already on.') }
+        return $o.Set('fixed', ('Turned back on: ' + ($fixed.ToArray() -join ', ') + '.'))
+    }
+
+    hidden [RepairOutcome] TempDir([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $made = [System.Collections.Generic.List[string]]::new()
+        foreach ($n in @('TEMP', 'TMP')) {
+            $p = [EnvUtil]::Get($n)
+            if ([string]::IsNullOrEmpty($p)) { continue }
+            if ([System.IO.Directory]::Exists($p)) { continue }
+            try { [void][System.IO.Directory]::CreateDirectory($p); $made.Add($p) }
+            catch { return $o.Set('failed', ('The folder ' + $p + ' could not be created: ' + $_.Exception.Message)) }
+        }
+        $tmp = [EnvUtil]::Get('TEMP')
+        if ($tmp -and ([FsUtil]::FirstWritable([string[]]@($tmp))).Length -eq 0) {
+            return $o.Set('failed', 'The TEMP folder exists, but Windows does not let this account write to it. Signing out and back in, or a new Windows user account, usually fixes that.')
+        }
+        if ($made.Count -eq 0) { return $o.Set('clean', 'The TEMP folder is there and writable.') }
+        return $o.Set('fixed', ('Created ' + ($made.ToArray() -join ', ') + '.'))
+    }
+
+    # network
+
+    hidden [double] Skew() {
+        $http = [NetUtil]::HttpProbe('https://go.microsoft.com/', 8000)
+        if (-not $http.Date) { $http = [NetUtil]::HttpProbe('https://download.microsoft.com/', 8000) }
+        if (-not $http.Date) { return [double]::NaN }
+        return [NetUtil]::SkewMinutes([string]$http.Date)
+    }
+
+    hidden [RepairOutcome] Clock([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $problem = $this.Enable('W32Time', 'demand', $true)
+        if ($problem.Length -gt 0) { return $o.Set('failed', ('The Windows Time service could not be started: ' + $problem)) }
+        $w32 = [NativeProc]::Sys32('w32tm.exe')
+        $r = [NativeProc]::Run($w32, @('/resync', '/force'), 60)
+        if ((-not $r.Ok()) -and (-not $this.Managed)) {
+            # no usable time server configured: use Microsoft's, which is also what Windows uses out of the box
+            if (([RepairBackup]::Key($this.Ctx, 'SYSTEM\CurrentControlSet\Services\W32Time\Parameters', 'time-settings')).Length -gt 0) {
+                [void][NativeProc]::Run($w32, @('/config', '/manualpeerlist:time.windows.com,0x8', '/syncfromflags:manual', '/update'), 60)
+                Start-Sleep -Seconds 2
+                $r = [NativeProc]::Run($w32, @('/resync', '/force'), 60)
+            }
+        }
+        $skew = $this.Skew()
+        if ([double]::IsNaN($skew)) {
+            if ($r.Ok()) { return $o.Set('fixed', 'The clock was set from the internet.') }
+            return $o.Set('failed', ('Windows could not reach a time server: ' + [Fmt]::Trunc($r.Combined(), 120)))
+        }
+        $abs = [Math]::Abs($skew)
+        if ($abs -le 5) { return $o.Set('fixed', 'The clock is right now.') }
+        if ($abs -ge 55 -and ([Math]::Abs($abs - [Math]::Round($abs / 60.0) * 60.0) -le 5)) {
+            return $o.Set('partial', ('The clock is still about ' + [string][Math]::Round($abs / 60.0) + ' hour(s) off, which usually means the time zone is wrong. Set it in Settings > Time & language > Date & time.'))
+        }
+        return $o.Set('failed', ('The clock is still about ' + [string][Math]::Round($abs, 0) + ' minutes off. Set it in Settings > Time & language > Date & time ("Set time automatically", then "Sync now").'))
+    }
+
+    hidden [RepairOutcome] Dns([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $r = [NativeProc]::Run([NativeProc]::Sys32('ipconfig.exe'), @('/flushdns'), 30)
+        if ($r.Ok()) { return $o.Set('fixed', 'The cache is cleared.') }
+        return $o.Set('failed', ('ipconfig did not clear it: ' + [Fmt]::Trunc($r.Combined(), 120)))
+    }
+
+    static [bool] WinHttpProxySet() {
+        $blob = [RegUtil]::Get('HKLM', '64', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections', 'WinHttpSettings')
+        if ($blob -is [byte[]] -and $blob.Length -gt 12) { return ((([int]$blob[8]) -band 2) -ne 0) }
+        return $false
+    }
+
+    hidden [RepairOutcome] Proxy([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        if (-not [Repairer]::WinHttpProxySet()) { return $o.Set('clean', 'No system proxy is set any more.') }
+        $copy = [RepairBackup]::Key($this.Ctx, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections', 'proxy-settings')
+        if ($copy.Length -eq 0) { return $o.Set('failed', 'A copy of the setting could not be saved first, so it was not changed.') }
+        $netsh = [NativeProc]::Sys32('netsh.exe')
+        $before = [NativeProc]::Run($netsh, @('winhttp', 'show', 'proxy'), 30)
+        $this.Ctx.Log.Info('system proxy before the reset: ' + $before.Combined())
+        $r = [NativeProc]::Run($netsh, @('winhttp', 'reset', 'proxy'), 30)
+        if ((-not $r.Ok()) -or [Repairer]::WinHttpProxySet()) { return $o.Set('failed', ('netsh did not reset it: ' + [Fmt]::Trunc($r.Combined(), 120))) }
+        return $o.Set('fixed', 'Windows connects directly again. (Before, it was: ' + [Fmt]::Trunc(($before.Combined() -replace '\s+', ' ').Trim(), 120) + ')')
+    }
+
+    hidden [RepairOutcome] Hosts([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $path = [HostsFile]::Path()
+        if (-not [System.IO.File]::Exists($path)) { return $o.Set('clean', 'There is no hosts file.') }
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $enc = [System.Text.Encoding]::Default
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $enc = [System.Text.UTF8Encoding]::new($true) }
+        elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { $enc = [System.Text.UnicodeEncoding]::new($false, $true) }
+        $text = $enc.GetString($bytes)
+        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+        $lines = [regex]::Split($text, '\r?\n')
+        $new = [HostsFile]::Unblock($lines, ('turned off by OfficeRescue ' + [datetime]::Now.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)))
+        $count = 0
+        foreach ($l in $lines) { if ([HostsFile]::Kind($l) -eq 'office') { $count++ } }
+        if ($count -eq 0) { return $o.Set('clean', 'No line blocks a server Office needs.') }
+        $copy = [EnvUtil]::Join([RepairBackup]::Dir($this.Ctx), 'hosts')
+        try { [System.IO.File]::Copy($path, $copy, $true) }
+        catch { return $o.Set('failed', ('A copy of the hosts file could not be saved first, so it was not changed: ' + $_.Exception.Message)) }
+        $fi = [System.IO.FileInfo]::new($path)
+        $wasReadOnly = $fi.IsReadOnly
+        try {
+            if ($wasReadOnly) { $fi.IsReadOnly = $false }
+            [System.IO.File]::WriteAllText($path, ($new -join "`r`n"), $enc)
+        }
+        catch { return $o.Set('failed', ('Windows did not let OfficeRescue change the hosts file (security software often protects it): ' + $_.Exception.Message)) }
+        finally { try { if ($wasReadOnly) { $fi.IsReadOnly = $true } } catch { } }
+        [void][NativeProc]::Run([NativeProc]::Sys32('ipconfig.exe'), @('/flushdns'), 30)
+        return $o.Set('fixed', ('Turned off ' + [string]$count + ' line(s). The old file is saved as ' + $copy + '.'))
+    }
+
+    hidden [RepairOutcome] Tls12([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $key = 'SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client'
+        if ([RegUtil]::GetInt('HKLM', '64', $key, 'Enabled', -99) -ne 0 -and [RegUtil]::GetInt('HKLM', '64', $key, 'DisabledByDefault', 0) -ne 1) {
+            return $o.Set('clean', 'TLS 1.2 is already on.')
+        }
+        $copy = [RepairBackup]::Key($this.Ctx, $key, 'tls12-client')
+        if ($copy.Length -eq 0) { return $o.Set('failed', 'A copy of the setting could not be saved first, so it was not changed.') }
+        try {
+            $base = [RegEdit]::OpenBase('64')
+            try {
+                $k = $base.OpenSubKey($key, $true)
+                if ($null -eq $k) { return $o.Set('failed', 'The setting could not be opened.') }
+                try {
+                    $k.SetValue('Enabled', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                    $k.SetValue('DisabledByDefault', 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+                }
+                finally { $k.Dispose() }
+            }
+            finally { $base.Dispose() }
+        }
+        catch { return $o.Set('failed', ('Windows refused the change: ' + $_.Exception.Message)) }
+        $o.Restart = $true
+        return $o.Set('fixed', ('TLS 1.2 is on again after a restart. The old setting is saved as ' + $copy + '.'))
+    }
+
+    hidden [RepairOutcome] MsiPolicy([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $key = 'SOFTWARE\Policies\Microsoft\Windows\Installer'
+        if ([RegUtil]::GetInt('HKLM', '64', $key, 'DisableMSI', 0) -eq 0) { return $o.Set('clean', 'Windows Installer is not blocked.') }
+        $copy = [RepairBackup]::Key($this.Ctx, $key, 'installer-policy')
+        if ($copy.Length -eq 0) { return $o.Set('failed', 'A copy of the setting could not be saved first, so it was not changed.') }
+        try {
+            $base = [RegEdit]::OpenBase('64')
+            try {
+                $k = $base.OpenSubKey($key, $true)
+                if ($null -ne $k) { try { $k.DeleteValue('DisableMSI', $false) } finally { $k.Dispose() } }
+            }
+            finally { $base.Dispose() }
+        }
+        catch { return $o.Set('failed', ('Windows refused the change: ' + $_.Exception.Message)) }
+        return $o.Set('fixed', ('The block is removed. The old setting is saved as ' + $copy + '.'))
+    }
+
+    hidden [RepairOutcome] UpdateSource([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $changed = [System.Collections.Generic.List[string]]::new()
+        $cfg = 'SOFTWARE\Microsoft\Office\ClickToRun\Configuration'
+        $url = [RegUtil]::GetString('HKLM', '64', $cfg, 'UpdateUrl')
+        if ($url -and ($url -match '^[A-Za-z]:\\') -and -not [System.IO.Directory]::Exists($url)) {
+            $copy = [RepairBackup]::Key($this.Ctx, $cfg, 'office-update-source')
+            if ($copy.Length -eq 0) { return $o.Set('failed', 'A copy of the setting could not be saved first, so it was not changed.') }
+            if ([RegEdit]::DeleteValue($cfg, 'UpdateUrl', $this.Ctx)) { $changed.Add('the Click-to-Run update source (copy: ' + $copy + ')') }
+        }
+        $pol = 'SOFTWARE\Policies\Microsoft\office\16.0\common\officeupdate'
+        $path = [RegUtil]::GetString('HKLM', '64', $pol, 'updatepath')
+        if ($path -and ($path -match '^[A-Za-z]:\\') -and -not [System.IO.Directory]::Exists($path) -and -not $this.Managed) {
+            $copy = [RepairBackup]::Key($this.Ctx, $pol, 'office-update-policy')
+            if ($copy.Length -gt 0) {
+                try {
+                    $base = [RegEdit]::OpenBase('64')
+                    try {
+                        $k = $base.OpenSubKey($pol, $true)
+                        if ($null -ne $k) { try { $k.DeleteValue('updatepath', $false); $changed.Add('the update-path policy (copy: ' + $copy + ')') } finally { $k.Dispose() } }
+                    }
+                    finally { $base.Dispose() }
+                }
+                catch { return $o.Set('failed', ('Windows refused the change: ' + $_.Exception.Message)) }
+            }
+        }
+        if ($changed.Count -eq 0) { return $o.Set('clean', 'Office already gets its updates from Microsoft.') }
+        return $o.Set('fixed', ('Removed ' + ($changed.ToArray() -join ' and ') + '.'))
+    }
+
+    hidden [RepairOutcome] PageFile([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $cs = [CimUtil]::First('Win32_ComputerSystem')
+        if ($null -eq $cs) { return $o.Set('failed', ('Windows did not answer: ' + [CimUtil]::LastError)) }
+        if ([bool]$cs.AutomaticManagedPagefile) { return $o.Set('clean', 'Windows already manages the page file.') }
+        $copy = [RepairBackup]::Key($this.Ctx, 'SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management', 'page-file-settings')
+        if ($copy.Length -eq 0) { return $o.Set('failed', 'A copy of the setting could not be saved first, so it was not changed.') }
+        try { Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true } -ErrorAction Stop }
+        catch { return $o.Set('failed', ('Windows refused the change: ' + $_.Exception.Message)) }
+        $o.Restart = $true
+        return $o.Set('fixed', 'Windows manages the page file again from the next restart.')
+    }
+
+    # space
+
+    hidden [RepairOutcome] Space([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $drive = [EnvUtil]::Get('SystemDrive') + '\'
+        $freeBefore = [long]-1
+        try { $freeBefore = [long]([System.IO.DriveInfo]::new($drive)).AvailableFreeSpace } catch { }
+        $total = [long]0
+        $notes = [System.Collections.Generic.List[string]]::new()
+        $places = [TempSweep]::Places()
+        for ($i = 0; $i -lt $places.Length; $i++) {
+            $dir = [string]$places[$i][0]
+            $age = [double]$places[$i][1]
+            if (-not [System.IO.Directory]::Exists($dir)) { continue }
+            [EventBus]::Emit('progress', @{ text = ('Clearing ' + $dir); done = $i; total = $places.Length })
+            $isUpdates = $dir -match '(?i)SoftwareDistribution\\Download$'
+            $isSharing = $dir -match '(?i)DeliveryOptimization\\Cache$'
+            $restartWu = $false
+            if ($isUpdates) {
+                if (@(Get-Process -Name 'TiWorker' -ErrorAction SilentlyContinue).Count -gt 0) { $notes.Add('Windows Update downloads were left alone: Windows is installing updates right now'); continue }
+                $wu = $this.Service('wuauserv')
+                if ($null -ne $wu -and [string]$wu.State -eq 'Running') {
+                    try { Stop-Service -Name 'wuauserv' -Force -ErrorAction Stop; $restartWu = $true }
+                    catch { $notes.Add('Windows Update downloads were left alone: the update service did not stop'); continue }
+                }
+            }
+            if ($isSharing -and (Get-Command -Name Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue)) {
+                $size = [TempSweep]::Walk($dir, 0.0, $false, 500000, 30)
+                try { Delete-DeliveryOptimizationCache -Force -ErrorAction Stop; $total += $size.Bytes; continue }
+                catch { $this.Ctx.Log.Warn('Delete-DeliveryOptimizationCache: ' + $_.Exception.Message) }
+            }
+            try {
+                $r = [TempSweep]::Walk($dir, $age, $true, 500000, 240)
+                $total += $r.Bytes
+                $this.Ctx.Log.Info('cleared ' + $dir + ': ' + [string]$r.Files + ' file(s), ' + [Fmt]::Bytes([double]$r.Bytes) + ', ' + [string]$r.Skipped + ' in use')
+            }
+            finally {
+                if ($restartWu) { try { Start-Service -Name 'wuauserv' -ErrorAction Stop } catch { } }
+            }
+        }
+        $freeAfter = [long]-1
+        try { $freeAfter = [long]([System.IO.DriveInfo]::new($drive)).AvailableFreeSpace } catch { }
+        $msg = 'Freed ' + [Fmt]::Bytes([double]$total) + '.'
+        if ($freeAfter -ge 0) { $msg = $msg + ' ' + [Fmt]::Bytes([double]$freeAfter) + ' is free on ' + $drive.TrimEnd([char]'\') + ' now.' }
+        if ($notes.Count -gt 0) { $msg = $msg + ' ' + ($notes.ToArray() -join '. ') + '.' }
+        if ($total -le 0) { return $o.Set('clean', ('There was nothing old enough to delete. ' + $msg).Trim()) }
+        return $o.Set('fixed', $msg)
+    }
+
+    hidden [RepairOutcome] Recycle([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $size = [TempSweep]::RecycleBytes()
+        if ($size -eq 0) { return $o.Set('clean', 'The Recycle Bin is already empty.') }
+        try { Clear-RecycleBin -Force -ErrorAction Stop }
+        catch { return $o.Set('failed', ('Windows did not empty it: ' + $_.Exception.Message)) }
+        $msg = 'Emptied.'
+        if ($size -gt 0) { $msg = 'Emptied (' + [Fmt]::Bytes([double]$size) + ').' }
+        return $o.Set('fixed', $msg)
+    }
+
+    # Windows
+
+    static [bool] WmiInconsistent([NativeResult]$r) {
+        if ($r.Combined() -match '(?i)\binconsistent\b|not consistent') { return $true }
+        return ($r.Started -and -not $r.TimedOut -and $r.ExitCode -ne 0)
+    }
+
+    hidden [RepairOutcome] Wmi([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $tool = [NativeProc]::Sys32('wbem\winmgmt.exe')
+        [void]$this.Enable('Winmgmt', 'auto', $true)
+        $check = [NativeProc]::Run($tool, @('/verifyrepository'), 300)
+        if (-not [Repairer]::WmiInconsistent($check)) {
+            if ([CimUtil]::Query('Win32_Service').Count -gt 0) { return $o.Set('clean', 'The WMI database is consistent and answers again.') }
+        }
+        [EventBus]::Emit('progress', @{ text = 'Rebuilding the WMI database'; done = 0; total = 0 })
+        $salvage = [NativeProc]::Run($tool, @('/salvagerepository'), 600)
+        $again = [NativeProc]::Run($tool, @('/verifyrepository'), 300)
+        if ([Repairer]::WmiInconsistent($again)) {
+            return $o.Set('failed', ('winmgmt could not rebuild it: ' + [Fmt]::Trunc($salvage.Combined(), 160) + ' Repairing Windows system files may help; if not, Windows needs a repair install.'))
+        }
+        $o.Restart = $true
+        return $o.Set('fixed', 'The WMI database was rebuilt. Restart Windows to finish.')
+    }
+
+    # chkdsk's exit codes: 0 no errors, 1 errors found and fixed, 2 clean-up done or needed, 3 errors that
+    # need the drive offline. What to do next for each.
+    static [string] DriveVerdict([int]$code) {
+        switch ($code) {
+            0 { return 'clean' }
+            1 { return 'fixed' }
+            2 { return 'schedule' }
+            3 { return 'schedule' }
+        }
+        return 'failed'
+    }
+
+    hidden [RepairOutcome] Drive([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        $drive = [EnvUtil]::Get('SystemDrive')
+        $vol = [CimUtil]::First('Win32_Volume', '', ("DriveLetter='" + $drive + "'"))
+        if ($null -ne $vol -and [bool]$vol.DirtyBitSet) {
+            $o.Restart = $true
+            return $o.Set('scheduled', 'Windows has already marked the drive for a check: it runs during the next restart. Let it finish.')
+        }
+        $run = [LiveRun]::new()
+        $run.Run($this.Ctx, [NativeProc]::Sys32('chkdsk.exe'), @($drive, '/scan'), 90, 'Disk check', $null, $false)
+        if (-not $run.Started) { return $o.Set('failed', ('chkdsk could not be started: ' + $run.Error)) }
+        if ($run.TimedOut) { return $o.Set('failed', 'chkdsk did not finish within 90 minutes, so it was stopped. Restart Windows and try again.') }
+        $this.Ctx.Log.Info('chkdsk /scan exit ' + [string]$run.ExitCode + ': ' + [Fmt]::Trunc($run.Text(), 400))
+        switch ([Repairer]::DriveVerdict($run.ExitCode)) {
+            'clean' { return $o.Set('clean', 'No errors were found on the drive.') }
+            'fixed' { return $o.Set('fixed', 'Errors were found and fixed while Windows was running.') }
+            'schedule' {
+                $set = [NativeProc]::Run([NativeProc]::Sys32('fsutil.exe'), @('dirty', 'set', $drive), 30)
+                if (-not $set.Ok()) { return $o.Set('failed', ('chkdsk found errors it can only fix at start-up, but the repair could not be booked: ' + [Fmt]::Trunc($set.Combined(), 120))) }
+                $o.Restart = $true
+                return $o.Set('scheduled', 'chkdsk found errors it can only fix while Windows starts. They are fixed during the next restart, which takes longer than usual. Do not turn the PC off while it runs.')
+            }
+        }
+        return $o.Set('failed', ('chkdsk stopped with code ' + [string]$run.ExitCode + ': ' + [Fmt]::Trunc($run.Text(), 160)))
+    }
+
+    # DISM's way of saying it could not get repair files (from Windows Update or elsewhere).
+    static [bool] DismNoSource([int]$code) {
+        $hex = '0x{0:X8}' -f $code
+        return (@('0x800F081F', '0x800F0906', '0x800F0907', '0x800F0950', '0x800F0954') -contains $hex)
+    }
+
+    # What System File Checker did, read from the lines it wrote to CBS.log during this run.
+    # 'unknown' when it left no [SR] line at all: it did not get as far as checking.
+    static [string] SfcVerdict([string[]]$lines) {
+        $cannot = 0
+        $repaired = 0
+        $checked = 0
+        foreach ($l in $lines) {
+            if ($l -notmatch '\[SR\]') { continue }
+            $checked++
+            if ($l -match '(?i)cannot repair') { $cannot++; continue }
+            if ($l -match '(?i)repairing (corrupted )?file|repaired file') { $repaired++; continue }
+            $m = [regex]::Match($l, '(?i)\[SR\] Repairing (\d+) ')
+            if ($m.Success -and [int]$m.Groups[1].Value -gt 0) { $repaired++ }
+        }
+        if ($cannot -gt 0) { return 'partial' }
+        if ($repaired -gt 0) { return 'fixed' }
+        if ($checked -gt 0) { return 'clean' }
+        return 'unknown'
+    }
+
+    hidden [string[]] CbsLinesSince([long]$offset) {
+        $path = [EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'Logs\CBS\CBS.log')
+        $out = [System.Collections.Generic.List[string]]::new()
+        try {
+            $fs = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            try {
+                if ($offset -lt 0 -or $offset -gt $fs.Length) { $offset = 0 }
+                $max = [long]16777216
+                if ($fs.Length - $offset -gt $max) { $offset = $fs.Length - $max }
+                [void]$fs.Seek($offset, [System.IO.SeekOrigin]::Begin)
+                $sr = [System.IO.StreamReader]::new($fs)
+                while ($true) {
+                    $line = $sr.ReadLine()
+                    if ($null -eq $line) { break }
+                    if ($line.Contains('[SR]')) { $out.Add($line) }
+                }
+            }
+            finally { $fs.Dispose() }
+        }
+        catch { $this.Ctx.Log.Warn('CBS.log: ' + $_.Exception.Message) }
+        return $out.ToArray()
+    }
+
+    hidden [long] CbsSize() {
+        try { return [long]([System.IO.FileInfo]::new([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'Logs\CBS\CBS.log'))).Length } catch { return [long]-1 }
+        return [long]-1   # not reached; keeps every code path returning
+    }
+
+    hidden [RepairOutcome] WinHealth([RepairInfo]$info) {
+        $o = [RepairOutcome]::new($info)
+        # DISM gets its repair files through Windows Update; switch the service on for the repair if it is off
+        $wu = $this.Service('wuauserv')
+        $wuWasOff = ($null -ne $wu -and [string]$wu.StartMode -eq 'Disabled')
+        if ($wuWasOff) { [void]$this.Enable('wuauserv', 'demand', $false) }
+        $dism = [LiveRun]::new()
+        try {
+            [EventBus]::Phase(('fix-' + $info.Id.ToLowerInvariant()), 'note', 'Part 1 of 2: DISM repairs the store of Windows files')
+            $dism.Run($this.Ctx, [NativeProc]::Sys32('dism.exe'), @('/Online', '/Cleanup-Image', '/RestoreHealth'), 180, 'Windows repair (DISM)', $null, $false)
+        }
+        finally {
+            if ($wuWasOff) { [void][NativeProc]::Run([NativeProc]::Sys32('sc.exe'), @('config', 'wuauserv', 'start=', 'disabled'), 30) }
+        }
+        $this.Ctx.Log.Info('DISM /RestoreHealth exit ' + [string]$dism.ExitCode + ': ' + [Fmt]::Trunc($dism.Text(), 400))
+        $dismOk = ($dism.ExitCode -eq 0 -or $dism.ExitCode -eq 3010)
+        $note = ''
+        if (-not $dism.Started) { return $o.Set('failed', ('DISM could not be started: ' + $dism.Error)) }
+        if ($dism.TimedOut) { $note = 'DISM did not finish within three hours and was stopped. ' }
+        elseif ([Repairer]::DismNoSource($dism.ExitCode)) { $note = 'DISM could not download repair files from Microsoft (check the internet connection, or that Windows Update is not blocked). ' }
+        elseif (-not $dismOk) { $note = 'DISM stopped with code ' + ('0x{0:X8}' -f $dism.ExitCode) + '. ' }
+
+        [EventBus]::Phase(('fix-' + $info.Id.ToLowerInvariant()), 'note', 'Part 2 of 2: System File Checker checks every system file')
+        $mark = $this.CbsSize()
+        $sfc = [LiveRun]::new()
+        $sfc.Run($this.Ctx, [NativeProc]::Sys32('sfc.exe'), @('/scannow'), 120, 'System File Checker (sfc)', [System.Text.Encoding]::Unicode, $false)
+        $this.Ctx.Log.Info('sfc /scannow exit ' + [string]$sfc.ExitCode + ': ' + [Fmt]::Trunc($sfc.Text(), 400))
+        if (-not $sfc.Started) { return $o.Set('failed', ($note + 'System File Checker could not be started: ' + $sfc.Error)) }
+        $verdict = [Repairer]::SfcVerdict($this.CbsLinesSince($mark))
+        $o.Restart = ($dism.ExitCode -eq 3010 -or $verdict -eq 'fixed' -or $verdict -eq 'partial')
+        if ($verdict -eq 'unknown') {
+            $last = ''
+            if ($sfc.Lines.Count -gt 0) { $last = ' It said: ' + [Fmt]::Trunc($sfc.Lines[$sfc.Lines.Count - 1], 160) }
+            $o.Restart = $true
+            return $o.Set('partial', ($note + 'System File Checker did not get to check the files.' + $last + ' Restart Windows and run this repair again.'))
+        }
+        if ($verdict -eq 'partial') {
+            return $o.Set('partial', ($note + 'Some system files could not be repaired. Restart Windows and run this repair once more; if it still fails, use Settings > System > Recovery > "Fix problems using Windows Update" (Windows 11).'))
+        }
+        if (-not $dismOk) {
+            return $o.Set('partial', ($note + 'System File Checker finished. If problems remain, use Settings > System > Recovery > "Fix problems using Windows Update" (Windows 11).'))
+        }
+        if ($verdict -eq 'fixed') { return $o.Set('fixed', 'Damaged Windows files were repaired. Restart Windows to finish.') }
+        if ($dism.ExitCode -eq 3010) { return $o.Set('fixed', 'The store of Windows files was repaired. Restart Windows to finish.') }
+        return $o.Set('fixed', 'Windows files are checked and repaired where needed.')
+    }
+
+    # Office
+
+    hidden [bool] OfficeBusy([datetime]$since) {
+        foreach ($p in [CimUtil]::Query('Win32_Process', '', "Name='OfficeClickToRun.exe' OR Name='OfficeC2RClient.exe'")) {
+            $cmd = [string]$p.CommandLine
+            if ([string]$p.Name -ieq 'OfficeC2RClient.exe') { return $true }
+            if ($cmd -match '(?i)scenario=') { return $true }
+        }
+        $log = [SetupLog]::Newest([SetupLog]::Dirs(''), $since, '')
+        if ($log) {
+            try { if (([datetime]::Now - [System.IO.File]::GetLastWriteTime($log)).TotalSeconds -lt 60) { return $true } } catch { }
+        }
+        return $false
+    }
+
+    hidden [RepairOutcome] OfficeRepair([RepairInfo]$info, [string]$kind, [int]$maxMinutes) {
+        $o = [RepairOutcome]::new($info)
+        $state = [OfficeState]::new($this.Ctx)
+        $state.Refresh()
+        $exe = [EnvUtil]::Join([EnvUtil]::Get('CommonProgramFiles'), 'Microsoft Shared\ClickToRun\OfficeClickToRun.exe')
+        if ($state.C2RProducts.Count -eq 0 -or -not [System.IO.File]::Exists($exe)) {
+            return $o.Set('failed', 'Office''s own repair tool is not on this PC (Office is missing or badly damaged). Use "Fix Office for me" instead.')
+        }
+        $platform = [string]$state.C2RPlatform
+        if ($platform -notmatch '^(?i)(x64|x86|arm64)$') { $platform = 'x64'; if (-not [Environment]::Is64BitOperatingSystem) { $platform = 'x86' } }
+        $culture = [string]$state.C2RCulture
+        if ($culture -notmatch '^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$') { $culture = 'en-us' }
+        $open = [ProcUtil]::Friendly([ProcUtil]::Running([ProcUtil]::AppNames()))
+        if ($open.Length -gt 0) { $this.Say('Closing the open Office apps first: ' + ($open -join ', ')) }
+        $argv = @('scenario=Repair', ('platform=' + $platform.ToLowerInvariant()), ('culture=' + $culture.ToLowerInvariant()), ('RepairType=' + $kind), 'forceappshutdown=True', 'DisplayLevel=False')
+        $start = [datetime]::Now
+        $p = $null
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = ($argv -join ' ')
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+        }
+        catch { return $o.Set('failed', ('Office''s repair tool could not be started: ' + $_.Exception.Message)) }
+        $label = 'Office Quick Repair'
+        if ($kind -eq 'FullRepair') { $label = 'Office Online Repair' }
+        $quietSince = [datetime]::MinValue
+        $stopNoted = $false
+        while ($true) {
+            $secs = ([datetime]::Now - $start).TotalSeconds
+            if ($secs -gt $maxMinutes * 60) {
+                if ($null -ne $p) { $p.Dispose() }
+                return $o.Set('failed', ($label + ' was still not finished after ' + [string]$maxMinutes + ' minutes. Restart Windows and check Office; run the repair again if needed.'))
+            }
+            if ($this.Ctx.Cancelled() -and -not $stopNoted) {
+                $stopNoted = $true
+                [Ui]::Warn('Stop was pressed: Microsoft''s repair is left to finish (stopping it half way would damage Office).')
+            }
+            $busy = ($null -ne $p -and -not $p.HasExited) -or $this.OfficeBusy($start.AddMinutes(-1))
+            if ($busy) { $quietSince = [datetime]::MinValue }
+            else {
+                if ($quietSince -eq [datetime]::MinValue) { $quietSince = [datetime]::Now }
+                if (([datetime]::Now - $quietSince).TotalSeconds -ge 45) { break }
+            }
+            $text = $label + ': working, ' + [Fmt]::Dur($secs)
+            [EventBus]::Emit('pulse', @{ label = $label; state = 'Busy'; text = 'Microsoft''s repair is working'; why = 'Office''s repair tool is running'; elapsed = [Math]::Round($secs, 0); bytes = 0; files = 0; rate = 0; io = 0; idle = 0; procs = 1 })
+            [Ui]::Progress($text)
+            Start-Sleep -Seconds 3
+        }
+        [Ui]::EndProgress()
+        if ($null -ne $p) { $p.Dispose() }
+        $state.Refresh()
+        $this.Ctx.Log.Info('after ' + $label + ': last scenario ' + $state.LastScenario + ' / ' + $state.LastScenarioResult)
+        if ($state.LastScenario -match '(?i)repair' -and $state.LastScenarioResult -match '(?i)fail|error|cancel') {
+            return $o.Set('failed', ($label + ' reported: ' + $state.LastScenarioResult + '. Restart Windows and try once more; if it fails again, use "Fix Office for me".'))
+        }
+        if (-not $state.IsInstalled()) { return $o.Set('failed', ($label + ' finished, but the Office apps are not there now. Use "Fix Office for me" to install them again.')) }
+        if ($kind -eq 'FullRepair') { return $o.Set('fixed', 'Office was reinstalled by Microsoft''s repair. Open Word or Excel; sign in again if it asks.') }
+        return $o.Set('fixed', 'Office''s files were checked and repaired. Open Word or Excel to try it.')
+    }
+}
+
 # Plays a scripted run without touching the system. It speaks exactly the same events as the real engine,
 # so the window (and the tests) can show what every situation looks like before it ever happens to someone.
 class DemoEngine {
@@ -6404,10 +7962,45 @@ class DemoEngine {
         [Ui]::Step('Preflight checks (demo)')
         $this.Nap(800)
         $this.Finding('SEC.AV.UNWANTED', 'Fail', 'Segurazo is installed and will most likely block the install', 'Segurazo is running and Windows does not list it as an antivirus. It protects itself from being stopped, even by an administrator.', 'Uninstall it with its own uninstaller (tick both boxes), restart Windows, then run OfficeRescue again.', $true)
+        $this.Finding('SVC.MSI.DISABLED', 'Critical', 'Windows Installer service is disabled', 'Office setup needs it.', 'Set the "Windows Installer" service start type to Manual.', $true)
         $this.Nap(500)
-        [EventBus]::Phase('preflight', 'fail', '1 problem blocks the install')
-        $this.Ctx.ResultMessage = 'Nothing was changed. 1 problem would stop the install: Segurazo is installed and will most likely block the install. Uninstall it with its own uninstaller (tick both boxes), restart Windows, then run OfficeRescue again.'
+        [EventBus]::Phase('preflight', 'fail', '2 problems block the install')
+        $found = [Finding]::new('SVC.MSI.DISABLED', 'Services', [Severity]::Critical, 'Windows Installer service is disabled', '', '', $true)
+        [RepairCatalog]::Publish($this.Ctx, [RepairCatalog]::Offers([object[]]@($found), '', 'Auto', $false, -1, -1))
+        [EventBus]::Emit('health', @{ office = 'none'; blockers = 2 })
+        $this.Ctx.ResultMessage = 'Nothing was changed. 2 problems would stop the install: Segurazo is installed and will most likely block the install, and the Windows Installer service is disabled. OfficeRescue can fix the second one for you; Segurazo must be uninstalled with its own uninstaller.'
         return [int][ExitCode]::Failed
+    }
+
+    # A repair run: what "Fix the ticked problems" looks like.
+    hidden [void] DemoFix([string]$id, [string]$state, [string]$message, [bool]$restart, [int]$steps) {
+        $info = [RepairCatalog]::Find($id)
+        $phase = 'fix-' + $id.ToLowerInvariant()
+        [EventBus]::Phase($phase, 'start', $info.Time)
+        [Ui]::Step($info.Title + ' (demo)')
+        for ($i = 1; $i -le $steps; $i++) {
+            if ($this.Ctx.Cancelled()) { throw [System.OperationCanceledException]::new('The demo was stopped.') }
+            $pct = [int](100 * $i / $steps)
+            [EventBus]::Emit('progress', @{ text = ($info.Title + ': ' + [string]$pct + '%'); done = $pct; total = 100 })
+            [Ui]::Progress($info.Title + ': ' + [string]$pct + '%')
+            $this.Nap(400)
+        }
+        [Ui]::EndProgress()
+        [EventBus]::Phase($phase, 'ok', $message)
+        [EventBus]::Emit('fixed', @{ id = $id; title = $info.Title; state = $state; message = $message; restart = $restart })
+        [Ui]::Ok($info.Title + ': ' + $message)
+    }
+
+    hidden [int] Fixes() {
+        $plan = [System.Collections.Generic.List[string]]::new()
+        foreach ($id in @('SERVICES', 'SPACE', 'WINHEALTH')) { $plan.Add('fix-' + $id.ToLowerInvariant() + '|' + ([RepairCatalog]::Find($id)).Title) }
+        [EventBus]::Plan($plan.ToArray())
+        $this.DemoFix('SERVICES', 'fixed', 'Turned back on: Windows Installer.', $false, 3)
+        $this.DemoFix('SPACE', 'fixed', 'Freed 3.4 GB. 41.2 GB is free on C: now.', $false, 8)
+        $this.DemoFix('WINHEALTH', 'fixed', 'Damaged Windows files were repaired. Restart Windows to finish.', $true, 30)
+        [EventBus]::Emit('health', @{ office = 'none'; blockers = 0 })
+        $this.Ctx.ResultMessage = 'All done: 3 repair(s) finished. Restart Windows to finish. (This was a demo: nothing on your PC was changed.)'
+        return [int][ExitCode]::RestartNeeded
     }
 
     [int] Run() {
@@ -6419,6 +8012,7 @@ class DemoEngine {
                 'Quiet' { $code = $this.Quiet() }
                 'DiskErrors' { $code = $this.DiskErrors() }
                 'Locked' { $code = $this.Locked() }
+                'Fixes' { $code = $this.Fixes() }
             }
         }
         catch [System.OperationCanceledException] {
@@ -6758,6 +8352,51 @@ class LogRow {
     [string] $Text = ''
 }
 
+# A repair the engine offers after a check (see RepairCatalog).
+class OfferRow {
+    [string] $Id = ''
+    [string] $Title = ''
+    [string] $What = ''
+    [string] $Time = ''
+    [int] $Minutes = 1
+    [bool] $Restart = $false
+    [bool] $Internet = $false
+    [bool] $Ticked = $true
+    [string] $Caution = ''
+    [string] $Reason = ''
+}
+
+# What one repair did.
+class FixRow {
+    [string] $Id = ''
+    [string] $Title = ''
+    [string] $State = ''
+    [string] $Message = ''
+    [bool] $Restart = $false
+
+    [string] Tone() {
+        switch ($this.State) {
+            'fixed' { return 'good' }
+            'clean' { return 'good' }
+            'scheduled' { return 'good' }
+            'partial' { return 'warn' }
+            'skipped' { return 'info' }
+        }
+        return 'bad'
+    }
+
+    [string] Label() {
+        switch ($this.State) {
+            'fixed' { return 'Fixed' }
+            'clean' { return 'Nothing needed fixing' }
+            'scheduled' { return 'Finishes at the next restart' }
+            'partial' { return 'Partly fixed' }
+            'skipped' { return 'Not run' }
+        }
+        return 'Not fixed'
+    }
+}
+
 # What the liveness badge should say right now.
 class LiveInfo {
     [string] $Key = 'starting'
@@ -6794,7 +8433,11 @@ class RunModel {
     [System.Collections.Generic.List[FindingRow]] $Findings
     [System.Collections.Generic.List[CauseRow]] $Causes
     [System.Collections.Generic.List[LogRow]] $Log
+    [System.Collections.Generic.List[OfferRow]] $Offers
+    [System.Collections.Generic.List[FixRow]] $Fixes
     [int] $LogSeq = 0
+    # 'healthy', 'broken' or 'none' once the engine has looked at Office; '' before
+    [string] $OfficeHealth = ''
 
     [string] $PhaseId = ''
     [string] $PhaseTitle = ''
@@ -6840,12 +8483,15 @@ class RunModel {
     [bool] $DirtyFindings = $true
     [bool] $DirtyCauses = $true
     [bool] $DirtyLog = $true
+    [bool] $DirtyOffers = $true
 
     RunModel() {
         $this.Steps = [System.Collections.Generic.List[StepRow]]::new()
         $this.Findings = [System.Collections.Generic.List[FindingRow]]::new()
         $this.Causes = [System.Collections.Generic.List[CauseRow]]::new()
         $this.Log = [System.Collections.Generic.List[LogRow]]::new()
+        $this.Offers = [System.Collections.Generic.List[OfferRow]]::new()
+        $this.Fixes = [System.Collections.Generic.List[FixRow]]::new()
     }
 
     hidden [void] Touch() { $this.Version = $this.Version + 1 }
@@ -6883,6 +8529,10 @@ class RunModel {
                 return 'Look for the reason'
             }
         }
+        if ($id.StartsWith('fix-', [System.StringComparison]::Ordinal)) {
+            $r = [RepairCatalog]::Find($id.Substring(4))
+            if ($null -ne $r) { return $r.Title }
+        }
         return $id
     }
 
@@ -6912,10 +8562,23 @@ class RunModel {
             $row = [StepRow]::new()
             $row.Id = $id
             $row.Title = $this.TitleFor($id)
-            $this.Steps.Add($row)
+            # a repair "Fix Office for me" makes on its way goes right below the step that made it
+            $at = -1
+            if ($id.StartsWith('fix-', [System.StringComparison]::Ordinal)) {
+                for ($i = 0; $i -lt $this.Steps.Count; $i++) { if ($this.Steps[$i].Id -eq $this.PhaseId) { $at = $i } }
+                if ($at -ge 0) {
+                    while (($at + 1) -lt $this.Steps.Count -and $this.Steps[$at + 1].Id.StartsWith('fix-', [System.StringComparison]::Ordinal)) { $at++ }
+                }
+            }
+            if ($at -ge 0) { $this.Steps.Insert($at + 1, $row) } else { $this.Steps.Add($row) }
         }
         if ($state -eq 'note') {
             $row.Note = $note
+            # a note from a step that is still running makes it the current step again
+            if ($row.State -eq 'start' -and $this.PhaseId -ne $id) {
+                $this.PhaseId = $id
+                $this.PhaseTitle = $row.Title
+            }
             if ($this.PhaseId -eq $id) { $this.PhaseNote = $note }
         }
         else {
@@ -6981,6 +8644,40 @@ class RunModel {
         }
         $this.Causes.Add($row)
         $this.DirtyCauses = $true
+    }
+
+    hidden [void] OnOffer([hashtable]$e) {
+        $row = [OfferRow]::new()
+        $row.Id = [EventData]::Text($e, 'id')
+        $row.Title = [EventData]::Text($e, 'title')
+        $row.What = [EventData]::Text($e, 'what')
+        $row.Time = [EventData]::Text($e, 'time')
+        $row.Minutes = [int][EventData]::Number($e, 'minutes')
+        $row.Restart = [EventData]::Flag($e, 'restart')
+        $row.Internet = [EventData]::Flag($e, 'internet')
+        $row.Ticked = [EventData]::Flag($e, 'ticked')
+        $row.Caution = [EventData]::Text($e, 'caution')
+        $row.Reason = [EventData]::Text($e, 'reason')
+        if ($row.Id.Length -eq 0) { return }
+        for ($i = 0; $i -lt $this.Offers.Count; $i++) {
+            if ($this.Offers[$i].Id -eq $row.Id) { $this.Offers[$i] = $row; $this.DirtyOffers = $true; return }
+        }
+        $this.Offers.Add($row)
+        $this.DirtyOffers = $true
+    }
+
+    hidden [void] OnFixed([hashtable]$e) {
+        $row = [FixRow]::new()
+        $row.Id = [EventData]::Text($e, 'id')
+        $row.Title = [EventData]::Text($e, 'title')
+        $row.State = [EventData]::Text($e, 'state')
+        $row.Message = [EventData]::Text($e, 'message')
+        $row.Restart = [EventData]::Flag($e, 'restart')
+        for ($i = 0; $i -lt $this.Fixes.Count; $i++) {
+            if ($this.Fixes[$i].Id -eq $row.Id) { $this.Fixes[$i] = $row; $this.DirtyFindings = $true; return }
+        }
+        $this.Fixes.Add($row)
+        $this.DirtyFindings = $true
     }
 
     hidden [void] OnDone([hashtable]$e, [datetime]$now) {
@@ -7049,6 +8746,12 @@ class RunModel {
                 $this.DirtyHeader = $true
             }
             'finding' { $this.OnFinding($e) }
+            'offer' { $this.OnOffer($e) }
+            'fixed' { $this.OnFixed($e) }
+            'health' {
+                $this.OfficeHealth = [EventData]::Text($e, 'office')
+                $this.DirtyOffers = $true
+            }
             'counts' {
                 $this.HasCounts = $true
                 $this.CountCritical = [int][EventData]::Number($e, 'critical')
@@ -7220,6 +8923,11 @@ class RunModel {
             }
             'install' { return 'Installing usually takes 10 to 40 minutes. Quiet stretches while setup checks its files are normal; the meter shows if it is really stuck.' }
             'verify' { return 'Almost done: checking that every app is really there.' }
+            'fix-winhealth' { return 'Windows'' repair tools often stay at one percentage for many minutes. That is normal: let them finish, and do not turn the PC off.' }
+            'fix-drive' { return 'The disk check reads the whole drive. On a big or slow disk that takes a while.' }
+            'fix-officeonline' { return 'Online Repair downloads Office again and reinstalls it. It takes about as long as a fresh install.' }
+            'fix-officequick' { return 'Quick Repair checks every Office file on this PC. It needs no internet.' }
+            'fix-space' { return 'Deleting many small temporary files takes a moment.' }
         }
         return ''
     }
@@ -7249,6 +8957,39 @@ class RunModel {
         return $false
     }
 
+    # Windows must restart to finish or to clear what is in the way.
+    [bool] NeedsRestart() {
+        if ($this.Restart -or $this.CauseNeedsRestart()) { return $true }
+        foreach ($x in $this.Fixes) { if ($x.Restart -and ($x.State -ne 'skipped')) { return $true } }
+        foreach ($f in $this.Findings) {
+            if ($f.Id -eq 'PEND.REBOOT' -or $f.Id -eq 'HW.VOLUME.DIRTY') { return $true }
+            if ($f.Id -eq 'PEND.FILERENAME' -and $f.Blocking) { return $true }
+        }
+        return $false
+    }
+
+    [bool] FixesFailed() {
+        foreach ($x in $this.Fixes) { if (@('failed', 'partial') -contains $x.State) { return $true } }
+        return $false
+    }
+
+    # The action the person should take after this run: 'Auto' (Fix Office for me), 'Install', or ''.
+    [string] NextAction() {
+        if (-not $this.Finished -or $this.Demo) { return '' }
+        if ($this.Outcome -eq 'cancelled' -or $this.Outcome -eq 'crashed') { return '' }
+        if ($this.Action -eq 'Clean' -and (@('ok', 'restart') -contains $this.Outcome)) { return 'Install' }
+        if ($this.Action -eq 'Auto' -and $this.Outcome -eq 'restart') {
+            # a restart between removing the old Office and installing the new one: the fix is not finished yet
+            foreach ($s in $this.Steps) { if ($s.Id -eq 'install' -and $s.State -eq 'ok') { return '' } }
+            return 'Auto'
+        }
+        if (@('Diagnose', 'Repair', 'Verify') -notcontains $this.Action) { return '' }
+        if (@('broken', 'none') -notcontains $this.OfficeHealth) { return '' }
+        if ($this.HasBlockingFinding()) { return '' }
+        if ($this.Action -eq 'Repair' -and $this.FixesFailed()) { return '' }
+        return 'Auto'
+    }
+
     # What the person should do now that the run has ended: always one plain next step.
     [string] Next() {
         if (-not $this.Finished) { return '' }
@@ -7256,11 +8997,27 @@ class RunModel {
         foreach ($c in $this.Causes) {
             if ($fix.Length -eq 0 -and $c.Fix.Length -gt 0) { $fix = $c.Fix }
         }
+        $tick = 'Tick what you want fixed above and press "Fix the ticked problems". Nothing changes until you do.'
+        if ($this.Demo -and $this.NeedsRestart() -and $this.Fixes.Count -gt 0) { return 'In a real run, Windows would now restart to finish the repairs. This was a demo: nothing on this PC was changed.' }
+        $next = $this.NextAction()
+        if ($this.Action -eq 'Repair') {
+            if ($this.Outcome -eq 'restart' -or ($this.Outcome -eq 'ok' -and $this.NeedsRestart())) {
+                if ($next -eq 'Auto') { return 'Save your work, then press "Restart Windows now". When Windows is back, open OfficeRescue again: it shows the next step (Fix Office for me).' }
+                return 'Save your work, then press "Restart Windows now" to finish the repairs.'
+            }
+            if ($this.Outcome -eq 'ok') {
+                if ($next -eq 'Auto') { return 'Your PC is ready. Next: press "Next: Fix Office for me".' }
+                return 'Done. Nothing else is needed.'
+            }
+            if ($this.Outcome -eq 'failed') { return 'Some repairs did not work. The list says why; "Open report" has the details.' }
+        }
         switch ($this.Outcome) {
             'ok' {
+                if ($this.Offers.Count -gt 0 -and (@('Diagnose', 'Verify') -contains $this.Action)) { return $tick }
+                if ($next -eq 'Auto') { return 'Nothing was changed. Next: press "Next: Fix Office for me".' }
                 if ($this.Action -eq 'Diagnose' -or $this.Action -eq 'ScanTemplate') { return 'Nothing was changed. Open the report to read everything that was found.' }
                 if ($this.Action -eq 'Verify') { return 'Everything you asked for is installed. Open the apps once to sign in or activate them.' }
-                if ($this.Action -eq 'Clean') { return 'Office is removed. When you are ready, go back and choose "Install Office".' }
+                if ($this.Action -eq 'Clean') { return 'Office is removed. When you are ready, press "Next: Install Office".' }
                 return 'Next: open Word or Excel and sign in or enter your product key to activate Office. OfficeRescue never activates Office for you.'
             }
             'restart' { return 'Windows must restart before Office is ready. Save your work, then press "Restart Windows now".' }
@@ -7269,10 +9026,13 @@ class RunModel {
         }
         $lead = ''
         if ($this.CauseNeedsRestart()) { $lead = 'Restart Windows first. ' }
+        $more = ''
+        if ($this.Offers.Count -gt 0) { $more = ' OfficeRescue can fix some of the problems it found: tick them above and press "Fix the ticked problems".' }
         if ($fix.Length -gt 0) {
-            if ($this.CauseForbidsRetry()) { return ($lead + 'Do not run it again before this is fixed: ' + $fix) }
-            return ($lead + $fix)
+            if ($this.CauseForbidsRetry()) { return ($lead + 'Do not run it again before this is fixed: ' + $fix + $more) }
+            return ($lead + $fix + $more)
         }
+        if ($this.Offers.Count -gt 0) { return ($lead + 'OfficeRescue found problems it can fix. ' + $tick) }
         if ($lead.Length -gt 0) { return ($lead + 'Then run OfficeRescue again.') }
         return 'Open the report and send it to whoever is helping you. The details below show what happened.'
     }
@@ -7284,6 +9044,8 @@ class RunModel {
         if ($this.Message.Length -gt 0) { $lines.Add($this.Message) }
         foreach ($c in $this.Causes) { $lines.Add('Cause (' + $c.StrengthText() + '): ' + $c.Title + ' - ' + $c.Fix) }
         foreach ($f in $this.Findings) { $lines.Add('[' + $f.Severity + '] ' + $f.Title) }
+        foreach ($x in $this.Fixes) { $lines.Add('[' + $x.Label() + '] ' + $x.Title + ': ' + $x.Message) }
+        foreach ($o in $this.Offers) { $lines.Add('Can fix: ' + $o.Title) }
         if ($this.ReportTxt.Length -gt 0) { $lines.Add('Report: ' + $this.ReportTxt) }
         return ($lines.ToArray() -join [Environment]::NewLine)
     }
@@ -7306,6 +9068,8 @@ class LaunchOptions {
     [bool] $Force = $false
     [string] $Demo = ''
     [bool] $DemoFast = $false
+    # Repair: the repair ids that were ticked
+    [string[]] $Fix = @()
     # what "Choose for me" means on this PC (see OwnedOffice), and what is there now
     [string] $AutoProduct = 'M365-Home'
     [string] $AutoSource = ''
@@ -7316,9 +9080,10 @@ class LaunchOptions {
         switch ($this.Action) {
             'Auto' { return 'Fix Office' }
             'Diagnose' { return 'Check this PC' }
+            'Repair' { return 'Fix this PC' }
             'Clean' { return 'Remove Office' }
             'Install' { return 'Install Office' }
-            'Verify' { return 'Check the Office install' }
+            'Verify' { return 'Check my Office' }
             'ScanTemplate' { return 'Check an Excel file' }
         }
         return 'Run'
@@ -7328,7 +9093,19 @@ class LaunchOptions {
 
     [bool] ChangesSystem() {
         if ($this.IsDemo() -or $this.DryRun) { return $false }
-        return (@('Auto', 'Clean', 'Install') -contains $this.Action)
+        return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action)
+    }
+
+    # The ticked repairs, in the order they run.
+    [RepairInfo[]] FixList() {
+        $out = [System.Collections.Generic.List[RepairInfo]]::new()
+        foreach ($id in [RepairCatalog]::Parse(($this.Fix -join ','), $null)) { $out.Add([RepairCatalog]::Find($id)) }
+        return $out.ToArray()
+    }
+
+    [bool] FixesOffice() {
+        foreach ($r in $this.FixList()) { if ($r.Id -like 'OFFICE*') { return $true } }
+        return $false
     }
 
     [bool] NeedsApps() { return (@('Auto', 'Install', 'Verify') -contains $this.Action) }
@@ -7365,18 +9142,23 @@ class LaunchOptions {
         if ($this.IsDemo()) { return 'Plays a scripted demo. Nothing on this PC is changed.' }
         $what = ''
         switch ($this.Action) {
-            'Auto' { $what = 'Check this PC, remove the old Office if there is one, install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', then check the result.' }
-            'Diagnose' { $what = 'Collect a health report about Windows, hardware, security software and Office. Nothing is changed.' }
+            'Auto' { $what = 'Check this PC (and fix small problems), remove the old Office if there is one, install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', then check the result.' }
+            'Diagnose' { $what = 'Check Windows, the disk, the network, security software and Office, and list what OfficeRescue can fix. Nothing is changed until you say yes.' }
+            'Repair' {
+                $names = [System.Collections.Generic.List[string]]::new()
+                foreach ($r in $this.FixList()) { $names.Add($r.Title) }
+                $what = 'Fix: ' + ($names.ToArray() -join ', ') + '.'
+            }
             'Clean' { $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.' }
             'Install' { $what = 'Install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', without removing anything first.' }
-            'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed and start.' }
+            'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed, and offer Microsoft''s own repair for Office.' }
             'ScanTemplate' { $what = 'Read the Excel file and report the Office version it needs.' }
         }
         if ($this.DryRun -and $this.ChangesSystemIgnoringPreview()) { $what = 'Preview only: ' + $what + ' (nothing will really be changed)' }
         return $what
     }
 
-    hidden [bool] ChangesSystemIgnoringPreview() { return (@('Auto', 'Clean', 'Install') -contains $this.Action) }
+    hidden [bool] ChangesSystemIgnoringPreview() { return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action) }
 
     [string[]] Problems() {
         $p = [System.Collections.Generic.List[string]]::new()
@@ -7397,6 +9179,7 @@ class LaunchOptions {
             if (-not [System.IO.File]::Exists($this.TemplatePath)) { $p.Add('The Excel file was not found: ' + $this.TemplatePath) }
         }
         if ($this.Action -eq 'ScanTemplate' -and [string]::IsNullOrWhiteSpace($this.TemplatePath)) { $p.Add('Choose the Excel file to check.') }
+        if ($this.Action -eq 'Repair' -and $this.FixList().Length -eq 0 -and -not $this.IsDemo()) { $p.Add('Tick at least one problem to fix.') }
         return $p.ToArray()
     }
 
@@ -7405,8 +9188,16 @@ class LaunchOptions {
         if (-not $this.ChangesSystem()) { return '' }
         $lines = [System.Collections.Generic.List[string]]::new()
         $lines.Add('OfficeRescue is about to:')
+        if ($this.Action -eq 'Repair') {
+            foreach ($l in [RepairCatalog]::Describe($this.FixList())) { $lines.Add($l) }
+            foreach ($w in $this.Warnings()) { $lines.Add(''); $lines.Add($w) }
+            $lines.Add('')
+            $lines.Add('Save your work and close your programs first. Keep the PC plugged in and do not turn it off while it works.')
+            $lines.Add('Copies are kept of every setting that is changed.')
+            return ($lines.ToArray() -join [Environment]::NewLine)
+        }
         $n = 1
-        if ($this.Action -eq 'Auto') { $lines.Add('  ' + [string]$n + '. Check this PC for problems that would stop an install'); $n++ }
+        if ($this.Action -eq 'Auto') { $lines.Add('  ' + [string]$n + '. Check this PC, and fix small problems that would stop an install (switched-off services, the clock, network settings)'); $n++ }
         if ($this.Action -eq 'Auto' -or $this.Action -eq 'Clean') {
             $lines.Add('  ' + [string]$n + '. Remove the Microsoft Office that is on this PC (your documents are not touched)'); $n++
         }
@@ -7431,6 +9222,12 @@ class LaunchOptions {
     [string[]] Warnings() {
         $w = [System.Collections.Generic.List[string]]::new()
         if (-not $this.ChangesSystem()) { return $w.ToArray() }
+        if ($this.Action -eq 'Repair') {
+            if ($this.FixesOffice() -and $this.OpenApps.Length -gt 0) {
+                $w.Add('Open now: ' + ($this.OpenApps -join ', ') + '. Office''s repair closes them, and anything not saved in them is lost. Save your work first.')
+            }
+            return $w.ToArray()
+        }
         $removes = (@('Auto', 'Clean') -contains $this.Action)
         if ($removes -and $this.OpenApps.Length -gt 0) {
             $w.Add('Open now: ' + ($this.OpenApps -join ', ') + '. OfficeRescue closes them, and anything not saved in them is lost. Save your work first.')
@@ -7468,6 +9265,7 @@ class LaunchOptions {
         if (-not [string]::IsNullOrWhiteSpace($this.Language)) { $a.Add('-Language'); $a.Add(([string]$this.Language -replace '\s', '')) }
         if (-not [string]::IsNullOrWhiteSpace($this.Architecture)) { $a.Add('-Architecture'); $a.Add($this.Architecture) }
         if (-not [string]::IsNullOrWhiteSpace($this.TemplatePath)) { $a.Add('-TemplatePath'); $a.Add($this.TemplatePath) }
+        if ($this.Fix.Length -gt 0) { $a.Add('-Fix'); $a.Add(($this.Fix -join ',')) }
         if ($this.DryRun) { $a.Add('-DryRun') }
         if ($this.KeepSource) { $a.Add('-KeepSource') }
         if ($this.Deep) { $a.Add('-Deep') }
@@ -7691,7 +9489,9 @@ class GuiController {
             return $false
         }
         if ($o.ChangesSystem() -and (-not $this.Ctx.IsAdmin)) {
-            $this.View.Notify('Administrator rights needed', 'Removing or installing Office needs administrator rights. Close this window, start OfficeRescue again and answer Yes when Windows asks.')
+            $what = 'Removing or installing Office needs administrator rights.'
+            if ($o.Action -eq 'Repair') { $what = 'Fixing these problems needs administrator rights.' }
+            $this.View.Notify('Administrator rights needed', ($what + ' Close this window, start OfficeRescue again and answer Yes when Windows asks.'))
             return $false
         }
         if ($o.ChangesSystem() -and [EnvUtil]::OnWindows()) {
@@ -7783,6 +9583,7 @@ class GuiController {
         if (-not $this.Running()) { return }
         if ($this.Model.CancelAsked) { return }
         $q = 'Stopping in the middle of an install can leave Office half-installed. OfficeRescue can clean that up the next time it runs. Stop now?'
+        if ($this.Model.Action -eq 'Repair') { $q = 'The repair that is running now is left to finish (stopping Windows'' own repair tools half way can damage Windows). The repairs after it are skipped. Stop after this one?' }
         if (-not $this.View.Confirm('Stop OfficeRescue?', $q, 'Stop', 'Keep going')) { return }
         $this.AskStop($now)
     }
@@ -7797,6 +9598,7 @@ class GuiController {
     [bool] CanClose([datetime]$now) {
         if (-not $this.Running()) { return $true }
         $q = 'OfficeRescue is still working. If you close the window now it stops the work, and Office may be left half-installed. Close anyway?'
+        if ($this.Model.Action -eq 'Repair') { $q = 'OfficeRescue is still repairing. If you close the window now, the repair that is running finishes in the background and the rest are skipped. Close anyway?' }
         if (-not $this.View.Confirm('Close OfficeRescue?', $q, 'Close', 'Keep going')) { return $false }
         $this.AskStop($now)
         $deadline = [datetime]::Now.AddSeconds(8)
@@ -7810,6 +9612,19 @@ class GuiController {
             $this.Conclude([datetime]::Now)
         }
         return $true
+    }
+
+    # Runs the repairs ticked on the result page of a check.
+    [bool] LaunchFixes([string[]]$ids, [datetime]$now) {
+        $o = [LaunchOptions]::new()
+        if ($null -ne $this.Last) {
+            $o.Apps = $this.Last.Apps
+            $o.Language = $this.Last.Language
+            $o.Product = $this.Last.Product
+        }
+        $o.Action = 'Repair'
+        $o.Fix = $ids
+        return $this.Launch($o, $now)
     }
 
     [bool] Retry([datetime]$now, [bool]$force) {
@@ -7967,7 +9782,7 @@ class GuiXaml {
     static [string[]] Names() {
         return [string[]]@(
             'Logo', 'Tagline', 'AdminBadge', 'AdminText', 'VersionText',
-            'HomePage', 'AdminWarn', 'AdminWarnText', 'ElevateBtn',
+            'HomePage', 'AdminWarn', 'AdminWarnText', 'ElevateBtn', 'ResumeBar', 'ResumeText', 'ResumeBtn', 'ResumeHide',
             'ActAuto', 'ActDiagnose', 'ActClean', 'ActInstall', 'ActVerify',
             'InstallCard', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
             'AddVisio', 'AddProject', 'LangBox', 'ArchBox',
@@ -7976,8 +9791,9 @@ class GuiXaml {
             'RunPage', 'RightScroll', 'Banner', 'BannerTitle', 'BannerSub', 'LiveHead', 'LiveDetail', 'BeatLine',
             'StepsPanel', 'PlanCard', 'PlanText',
             'TileElapsed', 'TileData', 'TileSpeed', 'TileSign',
-            'NowText', 'NowBar', 'HintText', 'CausesPanel', 'FindingsPanel', 'LogExpander', 'LogBox',
-            'StopBtn', 'ReportBtn', 'FolderBtn', 'CopyBtn', 'RestartBtn', 'AgainBtn', 'ForceBtn', 'BackBtn'
+            'NowText', 'NowBar', 'HintText', 'FixCard', 'FixHead', 'FixIntro', 'FixList', 'FixNote', 'FixBtn',
+            'CausesPanel', 'FindingsPanel', 'LogExpander', 'LogBox',
+            'StopBtn', 'ReportBtn', 'FolderBtn', 'CopyBtn', 'RestartBtn', 'AgainBtn', 'ForceBtn', 'NextBtn', 'BackBtn'
         )
     }
 
@@ -8137,16 +9953,30 @@ class GuiXaml {
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
 
-      <Border x:Name="AdminWarn" Grid.Row="0" Visibility="Collapsed" Background="#FFF4DB" BorderBrush="#E7C36A" BorderThickness="0,0,0,1" Padding="20,8">
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <TextBlock x:Name="AdminWarnText" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6B4A00"/>
-          <Button x:Name="ElevateBtn" Grid.Column="1" Content="Restart as administrator" Style="{StaticResource BtnGhost}"/>
-        </Grid>
-      </Border>
+      <StackPanel Grid.Row="0">
+        <Border x:Name="AdminWarn" Visibility="Collapsed" Background="#FFF4DB" BorderBrush="#E7C36A" BorderThickness="0,0,0,1" Padding="20,8">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="AdminWarnText" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#6B4A00"/>
+            <Button x:Name="ElevateBtn" Grid.Column="1" Content="Restart as administrator" Style="{StaticResource BtnGhost}"/>
+          </Grid>
+        </Border>
+        <Border x:Name="ResumeBar" Visibility="Collapsed" Background="#E6F4EA" BorderBrush="#9BCBA6" BorderThickness="0,0,0,1" Padding="20,8">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="ResumeText" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="#17462A" FontWeight="SemiBold"/>
+            <Button x:Name="ResumeBtn" Grid.Column="1" Content="Continue" Style="{StaticResource BtnPrimary}"/>
+            <Button x:Name="ResumeHide" Grid.Column="2" Content="Not now" Style="{StaticResource BtnGhost}"/>
+          </Grid>
+        </Border>
+      </StackPanel>
 
       <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <Grid Margin="20,16,20,8">
@@ -8159,22 +9989,22 @@ class GuiXaml {
           <Border Grid.Column="0" Style="{StaticResource Card}" VerticalAlignment="Top">
             <StackPanel>
               <TextBlock Text="What do you want to do?" Style="{StaticResource H2}"/>
-              <RadioButton x:Name="ActAuto" GroupName="act" IsChecked="True" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActDiagnose" GroupName="act" IsChecked="True" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Fix Office for me" FontWeight="SemiBold"/>
-                  <TextBlock Text="Recommended. Checks the PC, removes what is broken, installs Office fresh and checks the result." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Step 1: Check and fix this PC" FontWeight="SemiBold"/>
+                  <TextBlock Text="Start here. Finds what can stop Office from installing or working, and fixes it for you. Nothing is changed until you say yes." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
-              <RadioButton x:Name="ActDiagnose" GroupName="act" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActAuto" GroupName="act" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Only check this PC" FontWeight="SemiBold"/>
-                  <TextBlock Text="A health report about Windows, hardware, security software and Office. Nothing is changed." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Step 2: Fix Office for me" FontWeight="SemiBold"/>
+                  <TextBlock Text="Removes a broken Office, installs it fresh and checks the result. Small Windows problems are fixed on the way." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
-              <RadioButton x:Name="ActClean" GroupName="act" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActVerify" GroupName="act" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Remove Office" FontWeight="SemiBold"/>
-                  <TextBlock Text="Removes Office and its leftovers the official way. Nothing is installed." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Check and repair my Office" FontWeight="SemiBold"/>
+                  <TextBlock Text="For an Office that is installed but crashes or will not open: checks the apps and offers Microsoft's own repair." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
               <RadioButton x:Name="ActInstall" GroupName="act" Style="{StaticResource Choice}">
@@ -8183,10 +10013,10 @@ class GuiXaml {
                   <TextBlock Text="Downloads and installs the apps you choose. Nothing is removed first." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
-              <RadioButton x:Name="ActVerify" GroupName="act" Style="{StaticResource Choice}">
+              <RadioButton x:Name="ActClean" GroupName="act" Style="{StaticResource Choice}">
                 <StackPanel>
-                  <TextBlock Text="Check my Office" FontWeight="SemiBold"/>
-                  <TextBlock Text="Checks that the chosen apps are installed and ready." Style="{StaticResource Small}"/>
+                  <TextBlock Text="Remove Office" FontWeight="SemiBold"/>
+                  <TextBlock Text="Removes Office and its leftovers the official way. Nothing is installed." Style="{StaticResource Small}"/>
                 </StackPanel>
               </RadioButton>
             </StackPanel>
@@ -8376,6 +10206,16 @@ class GuiXaml {
               </StackPanel>
             </Border>
 
+            <Border x:Name="FixCard" Style="{StaticResource Card}" Margin="0,0,0,12" Visibility="Collapsed" BorderBrush="#0B7A78" BorderThickness="2">
+              <StackPanel>
+                <TextBlock x:Name="FixHead" Text="OfficeRescue can fix these for you" Style="{StaticResource H2}"/>
+                <TextBlock x:Name="FixIntro" Style="{StaticResource Small}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                <StackPanel x:Name="FixList"/>
+                <TextBlock x:Name="FixNote" Style="{StaticResource Small}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+                <Button x:Name="FixBtn" Content="Fix the ticked problems" Style="{StaticResource BtnPrimary}" HorizontalAlignment="Left" Padding="22,9"/>
+              </StackPanel>
+            </Border>
+
             <StackPanel x:Name="CausesPanel"/>
             <StackPanel x:Name="FindingsPanel"/>
 
@@ -8397,6 +10237,7 @@ class GuiXaml {
           <Button x:Name="RestartBtn" Content="Restart Windows now" Style="{StaticResource BtnDanger}"/>
           <Button x:Name="AgainBtn" Content="Try again" Style="{StaticResource BtnGhost}"/>
           <Button x:Name="ForceBtn" Content="Try anyway" Style="{StaticResource BtnGhost}"/>
+          <Button x:Name="NextBtn" Content="Next: Fix Office for me" Style="{StaticResource BtnPrimary}"/>
           <Button x:Name="BackBtn" Content="Back to start" Style="{StaticResource BtnPrimary}"/>
         </WrapPanel>
       </Border>
@@ -8434,10 +10275,19 @@ class GuiXaml {
         $bar = '#2F6FB0'
         if ($tone -eq 'warn') { $bg = '#FFF4DB'; $bar = '#D98A00' }
         if ($tone -eq 'bad') { $bg = '#FDECEA'; $bar = '#C73E31' }
+        if ($tone -eq 'good') { $bg = '#E6F4EA'; $bar = '#1E8E4E' }
         return ('<Border ' + [GuiXaml]::Ns() + ' Background="' + $bg + '" BorderBrush="' + $bar + '" BorderThickness="4,0,0,0" CornerRadius="6" Padding="12,9" Margin="0,0,0,8">' +
             '<StackPanel><TextBlock FontWeight="SemiBold" TextWrapping="Wrap" Foreground="#17212B"/>' +
             '<TextBlock FontSize="12" Foreground="#44546A" TextWrapping="Wrap" Margin="0,3,0,0"/>' +
             '<TextBlock FontSize="12" Foreground="#17212B" TextWrapping="Wrap" Margin="0,3,0,0"/></StackPanel></Border>')
+    }
+
+    # One repair in the "can fix" list: a tick box with the title, what it does, and why and how long.
+    static [string] FixRow() {
+        return ('<CheckBox ' + [GuiXaml]::Ns() + ' Margin="0,0,0,12" VerticalContentAlignment="Top">' +
+            '<StackPanel Margin="6,0,0,0"><TextBlock FontWeight="SemiBold" TextWrapping="Wrap" Foreground="#17212B"/>' +
+            '<TextBlock FontSize="12" Foreground="#44546A" TextWrapping="Wrap" Margin="0,2,0,0"/>' +
+            '<TextBlock FontSize="12" Foreground="#0B5F5E" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel></CheckBox>')
     }
 
     static [string] CauseCard() {
@@ -8666,6 +10516,177 @@ class ShortcutMaker {
     }
 }
 
+# Gives OfficeRescue's window a taskbar button of its own. Without this the window belongs to Windows
+# PowerShell: the taskbar shows PowerShell's icon, and "Pin to taskbar" pins PowerShell. The installer puts
+# the same id on its shortcuts, so the running window also joins a pinned OfficeRescue button.
+class TaskbarIdentity {
+    static [string] $LastError = ''
+    static [bool] $Ready = $false
+
+    static [string] Id() { return 'pyzain.OfficeRescue' }
+
+    static [string] Source() {
+        return @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace OfficeRescueShell
+{
+    public static class AppId
+    {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+        [DllImport("shell32.dll")]
+        private static extern int SHGetPropertyStoreForWindow(IntPtr window, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PropVariant value);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PropertyKey
+        {
+            public Guid Format;
+            public uint Id;
+
+            public PropertyKey(Guid format, uint id)
+            {
+                Format = format;
+                Id = id;
+            }
+        }
+
+        // PROPVARIANT: 16 bytes on 32-bit Windows, 24 on 64-bit; only the type and a string pointer are used.
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PropVariant
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr Pointer;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PropertyKey key);
+            [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+            [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+            [PreserveSig] int Commit();
+        }
+
+        private const ushort StringType = 31;
+        private const uint RelaunchCommand = 2;
+        private const uint RelaunchIcon = 3;
+        private const uint RelaunchName = 4;
+        private const uint AppUserModelId = 5;
+        private static readonly Guid AppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+
+        public static int ForProcess(string id)
+        {
+            return SetCurrentProcessExplicitAppUserModelID(id);
+        }
+
+        // The id of one window, and what "Pin to taskbar" should start and show for it. The relaunch details
+        // are set before the id, because the taskbar reads them when the id changes.
+        public static int ForWindow(IntPtr window, string id, string command, string name, string icon)
+        {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore store;
+            int hr = SHGetPropertyStoreForWindow(window, ref iid, out store);
+            if (hr != 0) return hr;
+            try
+            {
+                if (!string.IsNullOrEmpty(command))
+                {
+                    hr = Set(store, RelaunchCommand, command);
+                    if (hr == 0) hr = Set(store, RelaunchName, name);
+                    if (hr == 0 && !string.IsNullOrEmpty(icon)) hr = Set(store, RelaunchIcon, icon);
+                    if (hr != 0) return hr;
+                }
+                hr = Set(store, AppUserModelId, id);
+                if (hr == 0) hr = store.Commit();
+                return hr;
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(store);
+            }
+        }
+
+        private static int Set(IPropertyStore store, uint pid, string text)
+        {
+            PropertyKey key = new PropertyKey(AppUserModel, pid);
+            PropVariant value = new PropVariant();
+            value.Type = StringType;
+            value.Pointer = Marshal.StringToCoTaskMemUni(text);
+            try
+            {
+                return store.SetValue(ref key, ref value);
+            }
+            finally
+            {
+                PropVariantClear(ref value);
+            }
+        }
+    }
+}
+'@
+    }
+
+    static [bool] Load() {
+        if ([TaskbarIdentity]::Ready) { return $true }
+        try {
+            if (-not ('OfficeRescueShell.AppId' -as [type])) { Add-Type -TypeDefinition ([TaskbarIdentity]::Source()) -Language CSharp -ErrorAction Stop }
+            [TaskbarIdentity]::Ready = $true
+        }
+        catch { [TaskbarIdentity]::LastError = $_.Exception.Message }
+        return [TaskbarIdentity]::Ready
+    }
+
+    # What a pinned OfficeRescue button starts: the launcher when OfficeRescue is installed, else the script.
+    static [string] RelaunchCommand([string]$scriptPath) {
+        $exe = [ShortcutMaker]::LauncherExe($scriptPath)
+        if ($exe.Length -gt 0) { return ('"' + $exe + '"') }
+        if ([string]::IsNullOrEmpty($scriptPath)) { return '' }
+        return ('"' + [ShortcutMaker]::PowerShellExe() + '" ' + [ShortcutMaker]::Arguments($scriptPath))
+    }
+
+    static [string] RelaunchIcon([string]$scriptPath) {
+        $exe = [ShortcutMaker]::LauncherExe($scriptPath)
+        if ($exe.Length -gt 0) { return ($exe + ',0') }
+        $ico = [ShortcutMaker]::EnsureIcon()
+        if ($ico.Length -gt 0) { return ($ico + ',0') }
+        return ''
+    }
+
+    # Must run before the first window of the process exists.
+    static [bool] ForProcess() {
+        if (-not [TaskbarIdentity]::Load()) { return $false }
+        try {
+            $t = 'OfficeRescueShell.AppId' -as [type]
+            $hr = [int]$t::ForProcess([TaskbarIdentity]::Id())
+            if ($hr -eq 0) { return $true }
+            [TaskbarIdentity]::LastError = 'HRESULT 0x' + ('{0:X8}' -f $hr)
+        }
+        catch { [TaskbarIdentity]::LastError = $_.Exception.Message }
+        return $false
+    }
+
+    static [bool] ForWindow([object]$window, [string]$scriptPath) {
+        if (-not [TaskbarIdentity]::Load()) { return $false }
+        try {
+            $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
+            $hwnd = $helper.EnsureHandle()
+            $t = 'OfficeRescueShell.AppId' -as [type]
+            $hr = [int]$t::ForWindow($hwnd, [TaskbarIdentity]::Id(), [TaskbarIdentity]::RelaunchCommand($scriptPath), 'OfficeRescue', [TaskbarIdentity]::RelaunchIcon($scriptPath))
+            if ($hr -eq 0) { return $true }
+            [TaskbarIdentity]::LastError = 'HRESULT 0x' + ('{0:X8}' -f $hr)
+        }
+        catch { [TaskbarIdentity]::LastError = $_.Exception.Message }
+        return $false
+    }
+}
+
 # The real window. It only draws what the RunModel says and forwards button presses to the GuiController;
 # every WPF object is held as [object] (see WpfKit for why).
 class WpfView : GuiView {
@@ -8692,11 +10713,20 @@ class WpfView : GuiView {
     [string] $LastFault = ''
     [datetime] $LastFaultAt = [datetime]::MinValue
     [OwnedOffice] $Owned = $null
+    # the tick boxes of the "can fix" list, by repair id, and the run they were drawn for
+    [hashtable] $FixBoxes
+    [object] $OffersModel = $null
+    [int] $OffersCount = -1
+    # the note left before a restart ("next: Fix Office for me"), read once when the window opens
+    [bool] $ResumeChecked = $false
+    [string] $ResumeAction = ''
+    [string] $BackStyle = 'BtnPrimary'
 
     WpfView([Ctx]$ctx) {
         $this.Ctx = $ctx
         $this.N = @{}
         $this.AppBoxes = @{}
+        $this.FixBoxes = @{}
     }
 
     [object] El([string]$name) { return $this.N[$name] }
@@ -8869,6 +10899,7 @@ class WpfView : GuiView {
         [void]$demo.Items.Add($this.MenuEntry('Security program blocks the download', 'demo:Quiet'))
         [void]$demo.Items.Add($this.MenuEntry('The disk has errors', 'demo:DiskErrors'))
         [void]$demo.Items.Add($this.MenuEntry('A blocking problem is found before anything changes', 'demo:Locked'))
+        [void]$demo.Items.Add($this.MenuEntry('OfficeRescue repairs the PC (about 1 minute)', 'demo:Fixes'))
         $this.DemoMenu = $demo
     }
 
@@ -8915,7 +10946,11 @@ class WpfView : GuiView {
         $this.Hook('RestartBtn', 'click', 'OnRestart')
         $this.Hook('AgainBtn', 'click', 'OnAgain')
         $this.Hook('ForceBtn', 'click', 'OnForce')
+        $this.Hook('NextBtn', 'click', 'OnNext')
         $this.Hook('BackBtn', 'click', 'OnBack')
+        $this.Hook('FixBtn', 'click', 'OnFix')
+        $this.Hook('ResumeBtn', 'click', 'OnResume')
+        $this.Hook('ResumeHide', 'click', 'OnResumeHide')
 
         $self2 = $this
         $closing = {
@@ -9138,6 +11173,7 @@ class WpfView : GuiView {
         if ($this.Ctl.Running()) { return }
         $o = [LaunchOptions]::new()
         $o.Action = 'Auto'
+        if ($name -eq 'Fixes') { $o.Action = 'Repair' }
         $o.Demo = $name
         [void]$this.Ctl.Launch($o, [datetime]::Now)
     }
@@ -9191,7 +11227,78 @@ class WpfView : GuiView {
 
     [void] OnStart() {
         $o = $this.ReadOptions()
-        [void]$this.Ctl.Launch($o, [datetime]::Now)
+        if ($this.Ctl.Launch($o, [datetime]::Now)) { $this.ForgetResume() }
+    }
+
+    # "Fix the ticked problems" on the result page of a check.
+    [void] OnFix() {
+        if ($this.Ctl.Running()) { return }
+        $ids = [System.Collections.Generic.List[string]]::new()
+        foreach ($r in $this.Ctl.Model.Offers) {
+            $cb = $this.FixBoxes[$r.Id]
+            if ($null -ne $cb -and $cb.IsChecked -eq $true) { $ids.Add($r.Id) }
+        }
+        if ($ids.Count -eq 0) {
+            $this.Notify('Nothing is ticked', 'Tick the problems you want OfficeRescue to fix, then press the button again.')
+            return
+        }
+        # a demo never repairs anything for real: it plays the scripted repair run instead
+        if ($this.Ctl.Model.Demo) { $this.StartDemo('Fixes'); return }
+        [void]$this.Ctl.LaunchFixes($ids.ToArray(), [datetime]::Now)
+    }
+
+    # "Next: ..." after a run: back to the start page with the next action chosen.
+    [void] OnNext() {
+        if ($this.Ctl.Running()) { return }
+        $next = $this.Ctl.Model.NextAction()
+        $this.ShowHome()
+        $this.Choose($next)
+    }
+
+    hidden [void] Choose([string]$action) {
+        $name = ''
+        switch ($action) {
+            'Auto' { $name = 'ActAuto' }
+            'Install' { $name = 'ActInstall' }
+            'Diagnose' { $name = 'ActDiagnose' }
+            'Verify' { $name = 'ActVerify' }
+        }
+        if ($name.Length -gt 0) { $this.N[$name].IsChecked = $true }
+        $this.SyncHome()
+    }
+
+    [void] OnResume() {
+        $a = $this.ResumeAction
+        $this.ForgetResume()
+        $this.Choose($a)
+    }
+
+    [void] OnResumeHide() { $this.ForgetResume() }
+
+    hidden [void] ForgetResume() {
+        $this.ResumeAction = ''
+        [ResumeNote]::Clear([string]$this.Ctx.WorkDir)
+        $this.Vis('ResumeBar', $false)
+    }
+
+    # The first time the start page shows: if OfficeRescue asked for a restart before, say what comes next.
+    hidden [void] ShowResume() {
+        if ($this.ResumeChecked) { return }
+        $this.ResumeChecked = $true
+        $note = [ResumeNote]::Read([string]$this.Ctx.WorkDir)
+        if ($null -eq $note) { return }
+        # the note waits until Windows has really restarted
+        if (-not [ResumeNote]::RestartedSince([datetime]$note.When)) { $this.ResumeChecked = $false; return }
+        $text = ''
+        switch ([string]$note.Action) {
+            'Auto' { $text = 'Welcome back. Windows has restarted. Next step: Fix Office for me.' }
+            'Install' { $text = 'Welcome back. Windows has restarted. Next step: Install Office.' }
+            'Diagnose' { $text = 'Welcome back. Windows has restarted. Next step: check this PC again to see that everything is fixed.' }
+        }
+        if ($text.Length -eq 0) { [ResumeNote]::Clear([string]$this.Ctx.WorkDir); return }
+        $this.ResumeAction = [string]$note.Action
+        $this.SetText('ResumeText', $text)
+        $this.Vis('ResumeBar', $true)
     }
 
     [void] OnStop() { $this.Ctl.Stop([datetime]::Now) }
@@ -9248,7 +11355,12 @@ class WpfView : GuiView {
     [void] OnRestart() {
         $q = 'Windows will restart 15 seconds after you press Yes. Save your work first.' + [Environment]::NewLine + 'To cancel after pressing Yes: press the Windows key and R, type  shutdown /a  and press Enter.'
         if (-not $this.Confirm('Restart Windows now?', $q, 'Restart', 'Not now')) { return }
-        try { [void][System.Diagnostics.Process]::Start('shutdown.exe', '/r /t 15 /c "OfficeRescue: restarting to finish the Office changes"') }
+        # when the window is opened again after the restart, it says what comes next
+        $m = $this.Ctl.Model
+        $next = $m.NextAction()
+        if ($next.Length -eq 0 -and (@('Diagnose', 'Repair') -contains $m.Action)) { $next = 'Diagnose' }
+        if ($next.Length -gt 0) { [ResumeNote]::Write([string]$this.Ctx.WorkDir, $next, $m.Title) }
+        try { [void][System.Diagnostics.Process]::Start('shutdown.exe', '/r /t 15 /c "OfficeRescue: restarting to finish the changes"') }
         catch { $this.Notify('Windows could not be restarted from here', 'Restart it yourself from the Start menu.') }
     }
 
@@ -9294,6 +11406,7 @@ class WpfView : GuiView {
         catch { }
         $this.UpdateTaskbar('None', 0.0)
         $this.SyncHome()
+        $this.ShowResume()
     }
 
     [void] ShowRun([RunModel]$m) {
@@ -9310,6 +11423,11 @@ class WpfView : GuiView {
         $this.N['StepsPanel'].Children.Clear()
         $this.N['CausesPanel'].Children.Clear()
         $this.N['FindingsPanel'].Children.Clear()
+        $this.N['FixList'].Children.Clear()
+        $this.FixBoxes = @{}
+        $this.OffersModel = $null
+        $this.OffersCount = -1
+        $this.Vis('FixCard', $false)
         $this.Vis('PlanCard', $false)
         $this.N['LogExpander'].IsExpanded = $false
         $this.N['CopyBtn'].Content = 'Copy summary'
@@ -9325,6 +11443,8 @@ class WpfView : GuiView {
         if ($m.DirtyCauses) { $this.RenderCauses($m); $m.DirtyCauses = $false }
         if ($m.DirtyFindings) { $this.RenderFindings($m); $m.DirtyFindings = $false }
         if ($m.DirtyLog) { $this.RenderLog($m); $m.DirtyLog = $false }
+        $this.RenderOffers($m)
+        $m.DirtyOffers = $false
         $m.DirtyHeader = $false
         $this.RenderPlan($m)
         $this.RenderButtons($m)
@@ -9450,7 +11570,8 @@ class WpfView : GuiView {
         }
         elseif ($m.ProgressText.Length -gt 0) {
             $now1 = $m.ProgressText
-            if ($m.ProgressTotal -gt 0) { $now1 = $now1 + '  (' + [string][int]$m.ProgressDone + ' of ' + [string][int]$m.ProgressTotal + ')' }
+            # a total of 100 is a percentage, and the text already says it
+            if ($m.ProgressTotal -gt 0 -and $m.ProgressTotal -ne 100) { $now1 = $now1 + '  (' + [string][int]$m.ProgressDone + ' of ' + [string][int]$m.ProgressTotal + ')' }
         }
         elseif ($m.PhaseTitle.Length -gt 0) { $now1 = $m.PhaseTitle }
         else { $now1 = 'Starting up...' }
@@ -9539,7 +11660,85 @@ class WpfView : GuiView {
         $this.CauseCount = $m.Causes.Count
     }
 
+    # The "can fix" list: shown when a check or a run has ended and the engine offered repairs.
+    hidden [void] RenderOffers([RunModel]$m) {
+        $show = ($m.Finished -and $m.Offers.Count -gt 0 -and $m.Action -ne 'Repair')
+        if (-not $show) { $this.Vis('FixCard', $false); return }
+        if ([object]::ReferenceEquals($this.OffersModel, $m) -and $this.OffersCount -eq $m.Offers.Count -and -not $m.DirtyOffers) { return }
+        $this.OffersModel = $m
+        $this.OffersCount = $m.Offers.Count
+        $list = $this.N['FixList']
+        $list.Children.Clear()
+        $this.FixBoxes = @{}
+        foreach ($r in $m.Offers) {
+            $cb = [WpfKit]::Parse([GuiXaml]::FixRow())
+            $texts = $cb.Content.Children
+            $texts[0].Text = $r.Title
+            $texts[1].Text = $r.What
+            $meta = [System.Collections.Generic.List[string]]::new()
+            if ($r.Reason) { $meta.Add('For: ' + $r.Reason + '.') }
+            $meta.Add('Takes ' + $r.Time + '.')
+            if ($r.Restart) { $meta.Add('May need a restart.') }
+            if ($r.Internet) { $meta.Add('Needs the internet.') }
+            if ($r.Caution) { $meta.Add($r.Caution) }
+            $texts[2].Text = ($meta.ToArray() -join ' ')
+            $cb.IsChecked = $r.Ticked
+            $self = $this
+            $h = { param($sender, $e) try { $self.UpdateFixNote() } catch { $self.Fault($_.Exception.Message) } }.GetNewClosure()
+            $cb.Add_Checked($h)
+            $cb.Add_Unchecked($h)
+            $this.FixBoxes[$r.Id] = $cb
+            [void]$list.Children.Add($cb)
+        }
+        $this.SetText('FixIntro', 'Tick what you want fixed. Nothing changes until you press the button below.')
+        if ($m.Demo) { $this.SetText('FixIntro', 'This is a demo: pressing the button plays a scripted repair. Nothing on this PC is changed.') }
+        $this.Vis('FixCard', $true)
+        $this.UpdateFixNote()
+    }
+
+    [void] UpdateFixNote() {
+        $m = $this.Ctl.Model
+        $minutes = 0
+        $count = 0
+        $restart = $false
+        foreach ($r in $m.Offers) {
+            $cb = $this.FixBoxes[$r.Id]
+            if ($null -eq $cb -or $cb.IsChecked -ne $true) { continue }
+            $count++
+            $minutes += $r.Minutes
+            if ($r.Restart) { $restart = $true }
+        }
+        $t = 'Nothing is ticked yet.'
+        if ($count -gt 0) {
+            $t = [string]$count + ' ticked: '
+            if ($minutes -le 2) { $t = $t + 'about a minute.' } else { $t = $t + 'up to about ' + [string]$minutes + ' minutes.' }
+            if ($restart) { $t = $t + ' Windows may need a restart at the end (OfficeRescue asks first).' }
+        }
+        $this.SetText('FixNote', $t)
+        $this.N['FixBtn'].IsEnabled = ($count -gt 0)
+    }
+
+    # What each repair did, after a repair run.
+    hidden [void] RenderFixes([RunModel]$m) {
+        $panel = $this.N['FindingsPanel']
+        $panel.Children.Clear()
+        if ($m.Fixes.Count -eq 0) { return }
+        $head = New-Object System.Windows.Controls.TextBlock
+        $head.Text = 'What was done'
+        $head.Style = $this.Win.FindResource('H2')
+        [void]$panel.Children.Add($head)
+        foreach ($x in $m.Fixes) {
+            $card = [WpfKit]::Parse([GuiXaml]::FindingCard($x.Tone()))
+            $kids = $card.Child.Children
+            $kids[0].Text = $x.Label() + ': ' + $x.Title
+            if ($x.Message.Length -gt 0) { $kids[1].Text = $x.Message } else { $kids[1].Visibility = 'Collapsed' }
+            if ($x.Restart -and $x.State -ne 'skipped') { $kids[2].Text = 'Restart Windows to finish this one.' } else { $kids[2].Visibility = 'Collapsed' }
+            [void]$panel.Children.Add($card)
+        }
+    }
+
     hidden [void] RenderFindings([RunModel]$m) {
+        if ($m.Action -eq 'Repair') { $this.RenderFixes($m); return }
         $panel = $this.N['FindingsPanel']
         $panel.Children.Clear()
         if ($m.Findings.Count -eq 0 -and (-not $m.HasCounts)) { return }
@@ -9616,10 +11815,25 @@ class WpfView : GuiView {
         $this.Vis('ReportBtn', ($fin -and $hasReport))
         $this.Vis('FolderBtn', ($fin -and ($hasReport -or $m.OutDir.Length -gt 0)))
         $this.Vis('CopyBtn', $fin)
-        $this.Vis('RestartBtn', ($fin -and ($m.Restart -or $m.CauseNeedsRestart())))
-        $again = ($fin -and ($m.Outcome -ne 'ok') -and ($m.Outcome -ne 'restart') -and (-not $m.CauseForbidsRetry()))
+        $this.Vis('RestartBtn', ($fin -and $m.NeedsRestart() -and -not $m.Demo))
+        $again = ($fin -and ($m.Outcome -ne 'ok') -and ($m.Outcome -ne 'restart') -and (-not $m.CauseForbidsRetry()) -and $m.Action -ne 'Repair')
         $this.Vis('AgainBtn', $again)
         $this.Vis('ForceBtn', ($fin -and $m.Outcome -eq 'failed' -and $m.HasBlockingFinding()))
+        $next = $m.NextAction()
+        # while Windows must restart, the restart is the next step; the window says what follows when it opens again
+        $nextOn = ($fin -and $next.Length -gt 0 -and -not $m.NeedsRestart())
+        $this.Vis('NextBtn', $nextOn)
+        if ($nextOn) {
+            $label = 'Next: Fix Office for me'
+            if ($next -eq 'Install') { $label = 'Next: Install Office' }
+            if ($this.N['NextBtn'].Content -ne $label) { $this.N['NextBtn'].Content = $label }
+        }
+        $style = 'BtnPrimary'
+        if ($nextOn) { $style = 'BtnGhost' }
+        if ($style -ne $this.BackStyle) {
+            $this.BackStyle = $style
+            $this.N['BackBtn'].Style = $this.Win.FindResource($style)
+        }
         $this.Vis('BackBtn', $fin)
     }
 
@@ -9707,6 +11921,8 @@ class GuiApp {
             throw 'OfficeRescue must be started from its .ps1 file: the window runs a second copy of the file as its engine.'
         }
         if (-not [WpfKit]::Load()) { throw ('The window toolkit (WPF) could not be loaded: ' + [WpfKit]::LoadError) }
+        # before any window exists, so every window of this process gets OfficeRescue's own taskbar button
+        if (-not [TaskbarIdentity]::ForProcess()) { $this.Ctx.Log.Warn('taskbar identity (process): ' + [TaskbarIdentity]::LastError) }
         $this.Lock = $this.TakeWindowLock()
         if ($null -eq $this.Lock) {
             $mb = [WpfKit]::TypeOf('System.Windows.MessageBox')
@@ -9716,6 +11932,7 @@ class GuiApp {
         try {
             $win = [WpfView]::new($this.Ctx)
             $win.Build()
+            if (-not [TaskbarIdentity]::ForWindow($win.Win, $script)) { $this.Ctx.Log.Warn('taskbar identity (window): ' + [TaskbarIdentity]::LastError) }
             $ctl = [GuiController]::new($this.Ctx, $win, $script)
             $win.Attach($ctl)
             $this.View = $win
@@ -9802,6 +12019,7 @@ class GuiCheck {
     hidden [bool] Play([CheckView]$view, [GuiController]$ctl, [string]$scenario, [bool]$fast, [int]$seconds) {
         $o = [LaunchOptions]::new()
         $o.Action = 'Auto'
+        if ($scenario -eq 'Fixes') { $o.Action = 'Repair' }
         $o.Demo = $scenario
         $o.DemoFast = $fast
         $started = $ctl.Launch($o, [datetime]::Now)
@@ -9845,6 +12063,16 @@ class GuiCheck {
                 $this.Expect($m.Outcome -eq 'failed', 'outcome is "failed"', ('outcome was ' + $m.Outcome))
                 $this.Expect($m.HasBlockingFinding(), 'a blocking finding arrived', 'none')
                 $this.Expect($view.N['ForceBtn'].Visibility -eq 'Visible', 'the "Try anyway" button is shown', 'not visible')
+                $this.Expect($view.N['FixCard'].Visibility -eq 'Visible', 'the "can fix" list is shown', 'not visible')
+                $this.Expect($view.N['FixList'].Children.Count -eq $m.Offers.Count, 'one tick box per repair offered', ([string]$view.N['FixList'].Children.Count + ' boxes for ' + [string]$m.Offers.Count + ' offers'))
+                $this.Expect($view.N['FixBtn'].IsEnabled, 'the fix button can be pressed', 'it is disabled')
+            }
+            'Fixes' {
+                $this.Expect($m.Outcome -eq 'restart', 'outcome is "restart"', ('outcome was ' + $m.Outcome))
+                $this.Expect($m.Fixes.Count -eq 3, 'one result per repair', ([string]$m.Fixes.Count + ' results'))
+                $this.Expect($view.N['FindingsPanel'].Children.Count -eq ($m.Fixes.Count + 1), 'the results are drawn', ([string]$view.N['FindingsPanel'].Children.Count + ' items'))
+                $this.Expect($view.N['RestartBtn'].Visibility -ne 'Visible', 'a demo never offers to restart Windows', 'the restart button is visible')
+                $this.Expect($view.N['FixCard'].Visibility -ne 'Visible', 'no "can fix" list after the repairs', 'it is visible')
             }
         }
         $this.Picture($view, ('run-' + $scenario.ToLower()))
@@ -9869,7 +12097,9 @@ class GuiCheck {
             try { [void][WpfKit]::Parse([GuiXaml]::StepRow($st)); $this.Expect($true, $what, '') }
             catch { $this.Expect($false, $what, $_.Exception.Message) }
         }
-        foreach ($tone in @('info', 'warn', 'bad')) {
+        try { [void][WpfKit]::Parse([GuiXaml]::FixRow()); $this.Expect($true, 'the "can fix" row parses', '') }
+        catch { $this.Expect($false, 'the "can fix" row parses', $_.Exception.Message) }
+        foreach ($tone in @('info', 'warn', 'bad', 'good')) {
             $what = 'finding card "' + $tone + '" parses'
             try { [void][WpfKit]::Parse([GuiXaml]::FindingCard($tone)); $this.Expect($true, $what, '') }
             catch { $this.Expect($false, $what, $_.Exception.Message) }
@@ -9897,7 +12127,12 @@ class GuiCheck {
             $ico = [ShortcutMaker]::EnsureIcon()
             $this.Expect(($ico.Length -gt 0 -and [System.IO.File]::Exists($ico)), 'the shortcut icon can be written', [ShortcutMaker]::LastError)
 
-            foreach ($s in @('Success', 'Quiet', 'DiskErrors', 'Locked')) { $this.RunScenario($view, $ctl, $s) }
+            $this.Expect([TaskbarIdentity]::Load(), 'the taskbar code compiles', [TaskbarIdentity]::LastError)
+            # needs a real desktop session; a build server may not have one, so the answer is reported, not judged
+            if ([TaskbarIdentity]::ForWindow($view.Win, [string]$this.Ctx.ScriptPath)) { $this.Say('  info  the window got OfficeRescue''s own taskbar id') }
+            else { $this.Say('  info  the taskbar id was not set here: ' + [TaskbarIdentity]::LastError) }
+
+            foreach ($s in @('Success', 'Quiet', 'DiskErrors', 'Locked', 'Fixes')) { $this.RunScenario($view, $ctl, $s) }
 
             # a live run, stopped half way
             $this.Say('')
@@ -10320,7 +12555,7 @@ class SelfTest {
         $netSeen = $false
         foreach ($x in $hyps) { if ($x.Id -eq 'H-NETWORK') { $netSeen = $true } }
         [SelfTest]::Check('informational findings do not count as evidence', (-not $netSeen), '')
-        [SelfTest]::Has('advice without blockers and without Office', $d.Recommend($hyps), 'no Office leftovers were found')
+        [SelfTest]::Has('advice without blockers and without Office', $d.Recommend($hyps), 'No Office is installed')
 
         [void]$c.Report.Add('PEND.REBOOT', 'Pending', [Severity]::Fail, 'restart pending', '', '', $true)
         [SelfTest]::Has('advice with a blocker', $d.Recommend(@($d.Hypotheses())), 'blocks install')
@@ -10546,6 +12781,271 @@ class SelfTest {
         }
     }
 
+    static [object] Found([string]$id, [Severity]$sev) {
+        return [Finding]::new($id, 'Test', $sev, ('title of ' + $id), '', '', $false)
+    }
+
+    # repairs: what is offered for what, in which order, and the pure helpers behind the repairs
+    static [void] TestRepairs() {
+        [Ui]::Step('Repairs: what OfficeRescue offers to fix, and how it reads the tools it runs')
+        $ids = [RepairCatalog]::Ids()
+        [SelfTest]::Eq('repair ids are unique', @($ids | Select-Object -Unique).Count, $ids.Length)
+        $complete = $true
+        foreach ($r in [RepairCatalog]::All()) {
+            if ($r.Title.Length -lt 5 -or $r.What.Length -lt 20 -or $r.Time.Length -lt 3 -or $r.Minutes -lt 1) { $complete = $false }
+        }
+        [SelfTest]::Check('every repair says what it does and how long it takes', $complete, '')
+        [SelfTest]::Eq('ids are found whatever the case', ([RepairCatalog]::Find('winhealth')).Id, 'WINHEALTH')
+        $unknown = [System.Collections.Generic.List[string]]::new()
+        $parsed = [RepairCatalog]::Parse('space, WINHEALTH;dns,,nonsense SPACE', $unknown)
+        [SelfTest]::Eq('the chosen repairs run in catalog order, each once', ($parsed -join ','), 'DNS,SPACE,WINHEALTH')
+        [SelfTest]::Eq('an unknown name is reported', ($unknown.ToArray() -join ','), 'nonsense')
+        [SelfTest]::Eq('Online Repair replaces Quick Repair when both are ticked', (([RepairCatalog]::Parse('OFFICEQUICK,OFFICEONLINE', $null)) -join ','), 'OFFICEONLINE')
+        [SelfTest]::Eq('nothing chosen is nothing to run', ([RepairCatalog]::Parse('', $null)).Length, 0)
+
+        $f = [object[]]@([SelfTest]::Found('SVC.MSI.DISABLED', [Severity]::Critical), [SelfTest]::Found('NET.CLOCK', [Severity]::Info), [SelfTest]::Found('INT.DISM', [Severity]::Fail), [SelfTest]::Found('NET.PROXY.DEAD', [Severity]::Fail))
+        $offers = [RepairCatalog]::Offers($f, '', 'Diagnose', $false, -1, -1)
+        $got = @($offers | ForEach-Object { $_.Id }) -join ','
+        [SelfTest]::Eq('the findings decide the offers, in run order', $got, 'SERVICES,PROXY,WINHEALTH')
+        [SelfTest]::Has('an offer says which problem it answers', $offers[0].Reason, 'title of SVC.MSI.DISABLED')
+        [SelfTest]::Check('a problem the repair answers is ticked', $offers[0].Ticked, '')
+        [SelfTest]::Lacks('an informational finding asks for nothing', $got, 'CLOCK')
+        $managed = @([RepairCatalog]::Offers($f, '', 'Diagnose', $true, -1, -1) | ForEach-Object { $_.Id }) -join ','
+        [SelfTest]::Lacks('a work or school PC is not offered a proxy change', $managed, 'PROXY')
+        [SelfTest]::Has('...but still gets the rest', $managed, 'WINHEALTH')
+        $space = @([RepairCatalog]::Offers([object[]]@(), '', 'Diagnose', $false, 3221225472, 50))
+        [SelfTest]::Eq('3 GB of old temporary files is offered, without a finding', $space.Count, 1)
+        [SelfTest]::Check('...but not ticked: it is optional', ($space.Count -eq 1 -and -not $space[0].Ticked), '')
+        [SelfTest]::Has('...and the size is named', $space[0].What, '3.0 GB')
+        [SelfTest]::Eq('little to clear is not offered', @([RepairCatalog]::Offers([object[]]@(), '', 'Diagnose', $false, 52428800, 50)).Count, 0)
+        $bin = @([RepairCatalog]::Offers([object[]]@(), '', 'Diagnose', $false, -1, 524288000))
+        [SelfTest]::Check('a full Recycle Bin is offered, never ticked', ($bin.Count -eq 1 -and $bin[0].Id -eq 'RECYCLE' -and -not $bin[0].Ticked), '')
+        $low = [object[]]@([SelfTest]::Found('HW.DISK.LOW', [Severity]::Fail))
+        $lowOffer = @([RepairCatalog]::Offers($low, '', 'Diagnose', $false, 1073741824, -1))
+        [SelfTest]::Check('a full disk ticks "Free up disk space"', ($lowOffer.Count -eq 1 -and $lowOffer[0].Ticked), '')
+        $crash = [object[]]@([SelfTest]::Found('EVT.OFFICECRASH', [Severity]::Warn))
+        [SelfTest]::Eq('Office''s repair needs Office''s own repair tool', @([RepairCatalog]::Offers($crash, '', 'Diagnose', $false, -1, -1)).Count, 0)
+        $office = @([RepairCatalog]::Offers($crash, 'c2r', 'Diagnose', $false, -1, -1) | ForEach-Object { $_.Id }) -join ','
+        [SelfTest]::Eq('crashing Office apps get Quick Repair, and Online Repair as the next step', $office, 'OFFICEQUICK,OFFICEONLINE')
+        $verify = @([RepairCatalog]::Offers([object[]]@(), 'c2r', 'Verify', $false, -1, -1))
+        [SelfTest]::Eq('"Check and repair my Office" always offers both repairs', $verify.Count, 2)
+        [SelfTest]::Check('...unticked while nothing is wrong', ((-not $verify[0].Ticked) -and (-not $verify[1].Ticked)), '')
+        $retry = [object[]]@([SelfTest]::Found('EVT.DISKRETRY', [Severity]::Warn))
+        $retryOffer = @([RepairCatalog]::Offers($retry, '', 'Diagnose', $false, -1, -1))
+        [SelfTest]::Eq('many disk retries offer the disk check', $retryOffer[0].Id, 'DRIVE')
+        [SelfTest]::Check('...unticked: retries alone are often the cable or a USB device', (-not $retryOffer[0].Ticked), '')
+        $ioErr = [object[]]@([SelfTest]::Found('EVT.DISKRETRY', [Severity]::Warn), [SelfTest]::Found('EVT.DISKIO', [Severity]::Fail))
+        [SelfTest]::Check('...but ticked when the drive also reported errors', (@([RepairCatalog]::Offers($ioErr, '', 'Diagnose', $false, -1, -1))[0]).Ticked, '')
+
+        $plan = [RepairCatalog]::Describe([RepairInfo[]]@([RepairCatalog]::Find('DNS'), [RepairCatalog]::Find('WINHEALTH')))
+        $text = $plan -join ' '
+        [SelfTest]::Has('the plan lists each repair with its time', $text, '2. Repair Windows system files (15 to 45 minutes)')
+        [SelfTest]::Has('...the total time', $text, 'up to about 46 minutes')
+        [SelfTest]::Has('...the restart at the end', $text, 'restart at the end')
+        [SelfTest]::Has('...the internet', $text, 'internet')
+        [SelfTest]::Has('...and the caution', $text, 'do not turn the PC off')
+
+        $o = [RepairOutcome]::new([RepairCatalog]::Find('DNS'))
+        [SelfTest]::Eq('a fixed repair is an ok step', ($o.Set('fixed', 'x')).StepState(), 'ok')
+        [SelfTest]::Eq('a part fix is a warning step', ($o.Set('partial', 'x')).StepState(), 'warn')
+        [SelfTest]::Check('a failed repair is not good', (-not ($o.Set('failed', 'x')).Good()), '')
+        [SelfTest]::Check('booked for the next restart counts as good', ($o.Set('scheduled', 'x')).Good(), '')
+
+        [SelfTest]::Eq('DISM progress bar', [LiveRun]::PercentIn('[=========                 62.3%                          ]'), 62.3)
+        [SelfTest]::Eq('chkdsk progress takes the total, the last number', [LiveRun]::PercentIn('Progress: 1 of 9 done; Stage: 26%; Total: 8%; ETA: 0:01:23'), 8)
+        [SelfTest]::Eq('sfc progress with a space', [LiveRun]::PercentIn('Verification 45 % complete.'), 45)
+        [SelfTest]::Eq('a comma decimal', [LiveRun]::PercentIn('12,5%'), 12.5)
+        [SelfTest]::Eq('no percentage', [LiveRun]::PercentIn('Windows Resource Protection did not find any integrity violations.'), -1)
+        [SelfTest]::Eq('a number above 100 is not progress', [LiveRun]::PercentIn('250%'), -1)
+
+        [SelfTest]::Eq('chkdsk 0: nothing to do', [Repairer]::DriveVerdict(0), 'clean')
+        [SelfTest]::Eq('chkdsk 1: fixed while running', [Repairer]::DriveVerdict(1), 'fixed')
+        [SelfTest]::Eq('chkdsk 3: book a repair at start-up', [Repairer]::DriveVerdict(3), 'schedule')
+        [SelfTest]::Eq('an unknown chkdsk code is a failure', [Repairer]::DriveVerdict(7), 'failed')
+        [SelfTest]::Check('DISM 0x800F081F means no repair source', [Repairer]::DismNoSource(-2146498529), '')
+        [SelfTest]::Check('DISM success is not a source problem', (-not [Repairer]::DismNoSource(0)), '')
+        $cbs = [string[]]@('2026-12-16 18:06:31, Info  CSI  00000008 [SR] Verifying 100 components', '2026-12-16 18:16:31, Info  CSI  00000009 [SR] Repairing corrupted file \??\C:\Windows\x.dll', '2026-12-16 18:16:32, Info  CSI  0000000a [SR] Repair complete')
+        [SelfTest]::Eq('sfc repaired files', [Repairer]::SfcVerdict($cbs), 'fixed')
+        [SelfTest]::Eq('sfc could not repair a file', [Repairer]::SfcVerdict([string[]]@('x [SR] Cannot repair member file [l:10]"a.dll"')), 'partial')
+        [SelfTest]::Eq('sfc found nothing', [Repairer]::SfcVerdict([string[]]@('x [SR] Verify complete', 'x [SR] Repairing 0 components', 'x [SR] Beginning Verify and Repair transaction', 'x [SR] Repair complete')), 'clean')
+        [SelfTest]::Eq('...components to repair means it repaired something', [Repairer]::SfcVerdict([string[]]@('x [SR] Verify complete', 'x [SR] Repairing 2 components', 'x [SR] Repair complete')), 'fixed')
+        [SelfTest]::Eq('no [SR] line: sfc did not check anything', [Repairer]::SfcVerdict([string[]]@()), 'unknown')
+        $bad = [NativeResult]::new()
+        $bad.Started = $true
+        $bad.ExitCode = 0
+        $bad.StdOut = 'WMI repository is INCONSISTENT'
+        [SelfTest]::Check('winmgmt "inconsistent" is understood', [Repairer]::WmiInconsistent($bad), '')
+        $bad.StdOut = 'WMI repository is consistent'
+        [SelfTest]::Check('winmgmt "consistent" is understood', (-not [Repairer]::WmiInconsistent($bad)), '')
+
+        # the hosts file: only the names Office needs are unblocked
+        [SelfTest]::Eq('blocking the Office download servers', [HostsFile]::Kind('0.0.0.0 officecdn.microsoft.com'), 'office')
+        [SelfTest]::Eq('blocking telemetry is a privacy choice', [HostsFile]::Kind('0.0.0.0 vortex.data.microsoft.com'), 'block')
+        [SelfTest]::Eq('a redirect', [HostsFile]::Kind('10.1.1.1 go.microsoft.com'), 'map')
+        [SelfTest]::Eq('a comment is nothing', [HostsFile]::Kind('# 0.0.0.0 officecdn.microsoft.com'), '')
+        [SelfTest]::Eq('other names are nothing', [HostsFile]::Kind('127.0.0.1 localhost'), '')
+        [SelfTest]::Check('sign-in is needed', [HostsFile]::Needed('login.microsoftonline.com'), '')
+        [SelfTest]::Check('a sub-name of the CDN is needed', [HostsFile]::Needed('a.officecdn.microsoft.com.edgesuite.net'), '')
+        [SelfTest]::Check('a look-alike name is not', (-not [HostsFile]::Needed('officecdn.microsoft.com.evil.example')), '')
+        $hosts = [HostsFile]::Unblock([string[]]@('# hosts', '127.0.0.1 localhost', '0.0.0.0 telemetry.microsoft.com officecdn.microsoft.com', '', '0.0.0.0 vortex.data.microsoft.com'), 'turned off by OfficeRescue')
+        [SelfTest]::Eq('the line count grows by one: the kept block moves to its own line', $hosts.Length, 6)
+        [SelfTest]::Eq('the Office line is commented out', $hosts[2], '# turned off by OfficeRescue: 0.0.0.0 telemetry.microsoft.com officecdn.microsoft.com')
+        [SelfTest]::Eq('the telemetry block on that line is kept', $hosts[3], '0.0.0.0 telemetry.microsoft.com')
+        [SelfTest]::Eq('other blocks are left alone', $hosts[5], '0.0.0.0 vortex.data.microsoft.com')
+        [SelfTest]::Eq('blank lines are kept', $hosts[4], '')
+
+        # disk events and memory
+        [SelfTest]::Eq('the disk named in the event data', [DiskEvents]::DiskOf([string[]]@('\Device\Harddisk1\DR5', '0x1a'), ''), 1)
+        [SelfTest]::Eq('the disk named in the English text', [DiskEvents]::DiskOf([string[]]@(), 'The IO operation at logical block address 0x2 for Disk 2 (PDO name: \Device\0000003c) was retried.'), 2)
+        [SelfTest]::Eq('no disk named', [DiskEvents]::DiskOf([string[]]@('x'), 'nothing here'), -1)
+        [SelfTest]::Check('an event about another disk does not count', (-not [DiskEvents]::Counts(1, 0)), '')
+        [SelfTest]::Check('an event about the Windows disk counts', [DiskEvents]::Counts(0, 0), '')
+        [SelfTest]::Check('when the disk is unknown it counts', [DiskEvents]::Counts(-1, 0), '')
+        $tally = [EventCheck]::TallyDisks([int[]]@(153, 153, 51, 7), [int[]]@(0, 0, 1, -1))
+        [SelfTest]::Eq('retries are counted per disk', $tally[0].Retries, 2)
+        [SelfTest]::Eq('errors are counted per disk', $tally[1].Errors, 1)
+        [SelfTest]::Eq('unknown disks are counted too', $tally[-1].Errors, 1)
+        [SelfTest]::Check('16 GB with 2.5 GB free is not short of memory, whatever the page faults', (-not [PerfCheck]::MemoryShort(1221, 2630, 16015, 60)), '')
+        [SelfTest]::Check('300 MB free while pages are read back is short', [PerfCheck]::MemoryShort(900, 300, 4096, 70), '')
+        [SelfTest]::Check('95% of the commit limit in use is short', [PerfCheck]::MemoryShort(0, 3000, 16000, 95), '')
+        $skew = [NetUtil]::SkewMinutes([datetime]::UtcNow.AddMinutes(-10).ToString('r', [System.Globalization.CultureInfo]::InvariantCulture))
+        [SelfTest]::Check('clock skew from an HTTP Date header', ($skew -gt 9 -and $skew -lt 11), ([string]$skew))
+        [SelfTest]::Check('an unreadable Date header is not a number', [double]::IsNaN([NetUtil]::SkewMinutes('soon')), '')
+
+        # the note a restart leaves behind
+        $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-note-' + [guid]::NewGuid().ToString('N'))
+        [void][System.IO.Directory]::CreateDirectory($tmp)
+        try {
+            [SelfTest]::Check('no note, nothing to show', ($null -eq [ResumeNote]::Read($tmp)), '')
+            [ResumeNote]::Write($tmp, 'Auto', 'repairs')
+            $note = [ResumeNote]::Read($tmp)
+            [SelfTest]::Check('a note is read back', ($null -ne $note -and $note.Action -eq 'Auto'), '')
+            [System.IO.File]::WriteAllText([ResumeNote]::Path($tmp), ([datetime]::UtcNow.AddDays(-5).ToString('o') + [Environment]::NewLine + 'Auto' + [Environment]::NewLine + 'x'))
+            [SelfTest]::Check('an old note is ignored', ($null -eq [ResumeNote]::Read($tmp)), '')
+            [ResumeNote]::Clear($tmp)
+            [SelfTest]::Check('a cleared note is gone', (-not [System.IO.File]::Exists([ResumeNote]::Path($tmp))), '')
+        }
+        finally { try { [System.IO.Directory]::Delete($tmp, $true) } catch { } }
+    }
+
+    # "Free up disk space": only old files, only inside the folder, never through a link
+    static [void] TestSweep() {
+        [Ui]::Step('Free up disk space: what is deleted and what is never touched')
+        $root = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-sweep-' + [guid]::NewGuid().ToString('N'))
+        $outside = $root + '-outside'
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($root, 'old', 'deeper'))
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($root, 'new'))
+        [void][System.IO.Directory]::CreateDirectory($outside)
+        try {
+            $old = [datetime]::UtcNow.AddDays(-10)
+            foreach ($rel in @(@('a.tmp'), @('old', 'b.log'), @('old', 'deeper', 'c.dat'))) {
+                $p = [System.IO.Path]::Combine([string[]](@($root) + $rel))
+                [System.IO.File]::WriteAllBytes($p, [byte[]]::new(1000))
+                [System.IO.File]::SetLastWriteTimeUtc($p, $old)
+            }
+            [System.IO.File]::WriteAllBytes([System.IO.Path]::Combine($root, 'new', 'fresh.tmp'), [byte[]]::new(500))
+            $keep = [System.IO.Path]::Combine($outside, 'precious.docx')
+            [System.IO.File]::WriteAllBytes($keep, [byte[]]::new(700))
+            [System.IO.File]::SetLastWriteTimeUtc($keep, $old)
+            foreach ($d in @([System.IO.Path]::Combine($root, 'old', 'deeper'), [System.IO.Path]::Combine($root, 'old'))) { [System.IO.Directory]::SetLastWriteTimeUtc($d, $old) }
+            $linked = $false
+            try {
+                [void](New-Item -ItemType SymbolicLink -Path ([System.IO.Path]::Combine($root, 'link')) -Target $outside -ErrorAction Stop)
+                $linked = $true
+            }
+            catch { [Ui]::Info('(symbolic links are not allowed here; the link part is skipped)') }
+
+            $m = [TempSweep]::Walk($root, 48, $false, 10000, 30)
+            [SelfTest]::Eq('measuring counts only the old files', $m.Files, 3)
+            [SelfTest]::Eq('...and their size', $m.Bytes, 3000)
+            [SelfTest]::Check('...and deletes nothing', [System.IO.File]::Exists([System.IO.Path]::Combine($root, 'a.tmp')), '')
+            $limit = [TempSweep]::Walk($root, 48, $false, 2, 30)
+            [SelfTest]::Check('the sweep stops at its limit and says so', ($limit.Partial -and $limit.Files -eq 2), ('files ' + [string]$limit.Files))
+            $d = [TempSweep]::Walk($root, 48, $true, 10000, 30)
+            [SelfTest]::Eq('the old files are deleted', $d.Files, 3)
+            [SelfTest]::Check('a new file stays', [System.IO.File]::Exists([System.IO.Path]::Combine($root, 'new', 'fresh.tmp')), '')
+            [SelfTest]::Check('an old folder emptied by the sweep goes too', (-not [System.IO.Directory]::Exists([System.IO.Path]::Combine($root, 'old'))), '')
+            [SelfTest]::Check('the folder itself stays', [System.IO.Directory]::Exists($root), '')
+            if ($linked) { [SelfTest]::Check('a file behind a link is never touched', [System.IO.File]::Exists($keep), '') }
+            [SelfTest]::Eq('a folder that does not exist frees nothing', ([TempSweep]::Walk([System.IO.Path]::Combine($root, 'nope'), 0, $true, 10, 5)).Bytes, 0)
+        }
+        finally {
+            try { $lnk = [System.IO.Path]::Combine($root, 'link'); if ([System.IO.Directory]::Exists($lnk)) { [System.IO.Directory]::Delete($lnk) } } catch { }
+            try { [System.IO.Directory]::Delete($root, $true) } catch { }
+            try { [System.IO.Directory]::Delete($outside, $true) } catch { }
+        }
+    }
+
+    # what the check says about Office, and the next step it recommends
+    static [void] TestAdvice() {
+        [Ui]::Step('Advice after a check: healthy, damaged or missing Office')
+        $c = [SelfTest]::NewCtx()
+        $s = [OfficeState]::new($c)
+        [SelfTest]::Eq('no trace of Office', [Diagnoser]::Health($s, $c.Report), 'none')
+        $s.C2RPresent = $true
+        $s.C2RProducts = [string[]]@('O365ProPlusRetail')
+        $s.Apps['WINWORD.EXE'] = @{ Version = '16.0' }
+        $s.ClientExeExists = $true
+        $s.SvcExists = $true
+        $s.SvcStart = 'Auto'
+        [SelfTest]::Eq('installed, with its tools and service', [Diagnoser]::Health($s, $c.Report), 'healthy')
+        [void]$c.Report.Add('OFFICE.C2R.SVC', 'Office', [Severity]::Fail, 'service disabled', '', '')
+        [SelfTest]::Eq('a switched-off service can be fixed: still not broken', [Diagnoser]::Health($s, $c.Report), 'healthy')
+        $s.ClientExeExists = $false
+        [SelfTest]::Eq('its repair tool missing: broken', [Diagnoser]::Health($s, $c.Report), 'broken')
+        $s.ClientExeExists = $true
+        $s.Apps.Clear()
+        [SelfTest]::Eq('registered but no app files: leftovers', [Diagnoser]::Health($s, $c.Report), 'broken')
+        $s.Apps['WINWORD.EXE'] = @{ Version = '16.0' }
+        [void]$c.Report.Add('OFFICE.MIXED', 'Office', [Severity]::Warn, 'mixed', '', '')
+        [SelfTest]::Eq('MSI and Click-to-Run mixed: broken', [Diagnoser]::Health($s, $c.Report), 'broken')
+
+        $c2 = [SelfTest]::NewCtx()
+        $s2 = [OfficeState]::new($c2)
+        $s2.C2RProducts = [string[]]@('O365ProPlusRetail')
+        $s2.Apps['WINWORD.EXE'] = @{ Version = '16.0' }
+        $s2.ClientExeExists = $true
+        $s2.SvcExists = $true
+        $d = [Diagnoser]::new($c2, $s2)
+        $healthy = $d.Recommend([object[]]@(), 0)
+        [SelfTest]::Has('a healthy Office is not reinstalled', $healthy, 'nothing to reinstall')
+        [SelfTest]::Lacks('...and nobody is sent to "Fix Office for me"', $healthy, 'Choose "Fix Office for me"')
+        [SelfTest]::Has('...crashing apps go to Office''s own repair', $healthy, 'Check and repair my Office')
+        [SelfTest]::Has('fixable problems are counted in the advice', $d.Recommend([object[]]@(), 2), 'OfficeRescue can fix 2 problem(s)')
+        [SelfTest]::Eq('headline: healthy and nothing to do', [App]::CheckHeadline($c2, 'healthy', 0), 'Office is installed and looks healthy. Nothing needs fixing.')
+        [SelfTest]::Has('headline: healthy, with fixes', [App]::CheckHeadline($c2, 'healthy', 1), 'can fix 1 problem')
+        [SelfTest]::Has('headline: damaged Office', [App]::CheckHeadline($c2, 'broken', 0), 'Next: Fix Office for me')
+        [void]$c2.Report.Add('PEND.REBOOT', 'Pending', [Severity]::Fail, 'restart pending', '', '', $true)
+        [SelfTest]::Has('headline: a blocker comes first', [App]::CheckHeadline($c2, 'healthy', 0), '1 problem(s) would stop an Office install')
+
+        $c2.Report.Offers = [RepairCatalog]::Offers([object[]]@([SelfTest]::Found('SVC.MSI.DISABLED', [Severity]::Critical)), '', 'Diagnose', $false, -1, -1)
+        $txt = $c2.Report.ToText(@(), '9.9.9', $null)
+        [SelfTest]::Has('the report lists what can be fixed', $txt, 'WHAT OFFICERESCUE CAN FIX')
+        [SelfTest]::Has('...with the command to do it', $txt, '-Mode Repair -Fix SERVICES')
+        [SelfTest]::Has('the machine-readable report lists the repairs too', $c2.Report.ToJson(@(), '9.9.9', $null), '"repairs"')
+    }
+
+    # the taskbar button: what a pinned OfficeRescue starts and shows
+    static [void] TestTaskbar() {
+        [Ui]::Step('Taskbar: OfficeRescue''s own button')
+        [SelfTest]::Check('the id follows Microsoft''s CompanyName.ProductName form', ([TaskbarIdentity]::Id() -match '^[A-Za-z0-9]+\.[A-Za-z0-9]+$'), [TaskbarIdentity]::Id())
+        $app = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-pin-' + [guid]::NewGuid().ToString('N'))
+        [void][System.IO.Directory]::CreateDirectory($app)
+        try {
+            $script = [System.IO.Path]::Combine($app, 'OfficeRescue.ps1')
+            $cmd = [TaskbarIdentity]::RelaunchCommand($script)
+            [SelfTest]::Has('without the launcher, a pin starts the script in a window', $cmd, '-Mode Gui -HideConsole')
+            [SelfTest]::Has('...with its path quoted', $cmd, ('"' + $script + '"'))
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($app, 'OfficeRescue.exe'), 'x')
+            $exe = [System.IO.Path]::Combine($app, 'OfficeRescue.exe')
+            [SelfTest]::Eq('installed, a pin starts the launcher', [TaskbarIdentity]::RelaunchCommand($script), ('"' + $exe + '"'))
+            [SelfTest]::Eq('...and shows its icon', [TaskbarIdentity]::RelaunchIcon($script), ($exe + ',0'))
+            [SelfTest]::Eq('no script, no command', [TaskbarIdentity]::RelaunchCommand(''), '')
+        }
+        finally { try { [System.IO.Directory]::Delete($app, $true) } catch { } }
+        [SelfTest]::Check('the window code that sets it is plain C# 5', ([TaskbarIdentity]::Source() -match 'SetCurrentProcessExplicitAppUserModelID' -and [TaskbarIdentity]::Source() -notmatch '\$"'), '')
+    }
+
     # run everything
     static [void] Group([string]$name) {
         try {
@@ -10564,6 +13064,11 @@ class SelfTest {
                 'Installed' { [SelfTest]::TestInstalledLayout() }
                 'WorkFolder' { [SelfTest]::TestWorkFolder() }
                 'Choices' { [SelfTest]::TestChoices() }
+                'Repairs' { [SelfTest]::TestRepairs() }
+                'Sweep' { [SelfTest]::TestSweep() }
+                'Advice' { [SelfTest]::TestAdvice() }
+                'Taskbar' { [SelfTest]::TestTaskbar() }
+                'Fixes' { [GuiSelfTest]::TestFixes() }
                 'Args' { [GuiSelfTest]::TestArgs() }
                 'EventLines' { [GuiSelfTest]::TestEventLines() }
                 'Model' { [GuiSelfTest]::TestModel() }
@@ -10583,7 +13088,7 @@ class SelfTest {
         [SelfTest]::Passed = 0
         [SelfTest]::Failed = 0
         [Ui]::Head('Self-test: logic only, nothing on this PC is changed')
-        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'WorkFolder', 'Choices', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
+        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'WorkFolder', 'Choices', 'Repairs', 'Sweep', 'Advice', 'Taskbar', 'Args', 'EventLines', 'Model', 'Options', 'Fixes', 'Drawing', 'Pipeline', 'TemplateRun')) {
             [SelfTest]::Group($g)
         }
         [Ui]::Line('', '')
@@ -10917,6 +13422,129 @@ class GuiSelfTest {
         [SelfTest]::Lacks('no dry-run unless asked', $b, '-DryRun')
     }
 
+    # the "can fix" list, repair runs and what comes next
+    static [void] TestFixes() {
+        [Ui]::Step('Fix it for me: offers, repair runs and the next step')
+        $t0 = [GuiSelfTest]::T0()
+        $m = [RunModel]::new()
+        $m.Action = 'Diagnose'
+        $m.Apply([GuiSelfTest]::E('offer', @{ id = 'SERVICES'; title = 'Turn needed Windows services back on'; what = 'w'; time = 'a few seconds'; minutes = 1; restart = $false; internet = $false; ticked = $true; caution = ''; reason = 'Windows Installer service is disabled' }), $t0)
+        $m.Apply([GuiSelfTest]::E('offer', @{ id = 'WINHEALTH'; title = 'Repair Windows system files'; what = 'w'; time = '15 to 45 minutes'; minutes = 45; restart = $true; internet = $true; ticked = $true; caution = 'c'; reason = 'r' }), $t0)
+        $m.Apply([GuiSelfTest]::E('offer', @{ id = 'WINHEALTH'; title = 'Repair Windows system files'; what = 'w2'; time = '15 to 45 minutes'; minutes = 45; restart = $true; internet = $true; ticked = $false; caution = 'c'; reason = 'r' }), $t0)
+        [SelfTest]::Eq('offers are kept, once per repair', $m.Offers.Count, 2)
+        [SelfTest]::Check('...the newest version wins', ((-not $m.Offers[1].Ticked) -and $m.Offers[1].What -eq 'w2'), '')
+        [SelfTest]::Eq('...in the order they came', $m.Offers[0].Id, 'SERVICES')
+        $m.Apply([GuiSelfTest]::E('health', @{ office = 'none'; blockers = 0 }), $t0)
+        $m.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'No Office is installed yet.' }), $t0)
+        [SelfTest]::Has('after a check with offers, the next step is to tick and fix', $m.Next(), 'Fix the ticked problems')
+        [SelfTest]::Eq('no Office and nothing blocking: next is Fix Office for me', $m.NextAction(), 'Auto')
+        $m.Apply([GuiSelfTest]::E('finding', @{ id = 'PEND.REBOOT'; severity = 'Fail'; title = 'restart pending'; detail = ''; fix = ''; blocking = $true }), $t0)
+        [SelfTest]::Eq('...but not while something still blocks the install', $m.NextAction(), '')
+        [SelfTest]::Check('a pending restart shows the restart button', $m.NeedsRestart(), '')
+
+        $h = [RunModel]::new()
+        $h.Action = 'Diagnose'
+        $h.Apply([GuiSelfTest]::E('health', @{ office = 'healthy'; blockers = 0 }), $t0)
+        $h.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'Office is installed and looks healthy. Nothing needs fixing.' }), $t0)
+        [SelfTest]::Eq('a healthy Office needs no next step', $h.NextAction(), '')
+        [SelfTest]::Has('...and the advice says nothing was changed', $h.Next(), 'Nothing was changed')
+        [SelfTest]::Check('...and no restart', (-not $h.NeedsRestart()), '')
+
+        $r = [RunModel]::new()
+        $r.Action = 'Repair'
+        $r.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'fix-services'; title = 'Turn needed Windows services back on' }, @{ id = 'fix-winhealth'; title = 'Repair Windows system files' }) }), $t0)
+        $r.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-services'; state = 'start'; note = '' }), $t0)
+        $r.Apply([GuiSelfTest]::E('progress', @{ text = 'Windows repair (DISM): 62%, 4m'; done = 62; total = 100 }), $t0)
+        [SelfTest]::Eq('repair progress is a percentage', $r.ProgressTotal, 100)
+        $r.Apply([GuiSelfTest]::E('fixed', @{ id = 'SERVICES'; title = 'Turn needed Windows services back on'; state = 'fixed'; message = 'Turned back on: Windows Installer.'; restart = $false }), $t0)
+        $r.Apply([GuiSelfTest]::E('fixed', @{ id = 'WINHEALTH'; title = 'Repair Windows system files'; state = 'fixed'; message = 'Repaired.'; restart = $true }), $t0)
+        $r.Apply([GuiSelfTest]::E('health', @{ office = 'none'; blockers = 0 }), $t0)
+        $r.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'All done.' }), $t0)
+        [SelfTest]::Eq('each repair result is kept', $r.Fixes.Count, 2)
+        [SelfTest]::Eq('a fixed repair is drawn in green', $r.Fixes[0].Tone(), 'good')
+        [SelfTest]::Eq('...and labelled in words', $r.Fixes[0].Label(), 'Fixed')
+        [SelfTest]::Check('a repair that needs a restart shows the restart button', $r.NeedsRestart(), '')
+        [SelfTest]::Has('...and the advice says to restart, then what comes next', $r.Next(), 'Restart Windows now')
+        [SelfTest]::Has('...which is Fix Office for me', $r.Next(), 'Fix Office for me')
+        [SelfTest]::Eq('after the repairs, next is Fix Office for me', $r.NextAction(), 'Auto')
+        $f2 = [FixRow]::new()
+        $f2.State = 'failed'
+        [SelfTest]::Eq('a failed repair is drawn in red', $f2.Tone(), 'bad')
+        $r.Fixes.Add($f2)
+        [SelfTest]::Eq('no next step while a repair failed', $r.NextAction(), '')
+        [SelfTest]::Has('the summary lists the repairs', $r.SummaryText(), '[Fixed] Repair Windows system files')
+
+        $cl = [RunModel]::new()
+        $cl.Action = 'Clean'
+        $cl.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'Office is removed.' }), $t0)
+        [SelfTest]::Eq('after removing Office, next is Install Office', $cl.NextAction(), 'Install')
+        $cr = [RunModel]::new()
+        $cr.Action = 'Clean'
+        $cr.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'Office is removed. Restart Windows.' }), $t0)
+        [SelfTest]::Eq('...also when Windows must restart first', $cr.NextAction(), 'Install')
+        $ar = [RunModel]::new()
+        $ar.Action = 'Auto'
+        $ar.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'preflight'; title = 'Check this PC' }, @{ id = 'install'; title = 'Install Office' }) }), $t0)
+        $ar.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'Restart Windows first.' }), $t0)
+        [SelfTest]::Eq('a fix stopped for a restart goes on after it', $ar.NextAction(), 'Auto')
+        $ai = [RunModel]::new()
+        $ai.Action = 'Auto'
+        $ai.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'preflight'; title = 'Check this PC' }, @{ id = 'install'; title = 'Install Office' }) }), $t0)
+        $ai.Apply([GuiSelfTest]::E('phase', @{ id = 'install'; state = 'ok'; note = 'Installed' }), $t0)
+        $ai.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'Installed. Restart Windows.' }), $t0)
+        [SelfTest]::Eq('...but not once Office is installed', $ai.NextAction(), '')
+        $dm = [RunModel]::new()
+        $dm.Action = 'Repair'
+        $dm.Demo = $true
+        $dm.Apply([GuiSelfTest]::E('fixed', @{ id = 'WINHEALTH'; title = 'x'; state = 'fixed'; message = 'm'; restart = $true }), $t0)
+        $dm.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'demo' }), $t0)
+        [SelfTest]::Eq('a demo never suggests a next step', $dm.NextAction(), '')
+        [SelfTest]::Has('...and says Windows is not really restarted', $dm.Next(), 'This was a demo')
+
+        $a = [RunModel]::new()
+        $a.Action = 'Auto'
+        $a.Apply([GuiSelfTest]::E('plan', @{ phases = @(@{ id = 'preflight'; title = 'Check this PC' }, @{ id = 'clean'; title = 'Remove old Office' }) }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'preflight'; state = 'start'; note = '' }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-dns'; state = 'start'; note = '' }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-dns'; state = 'ok'; note = 'The cache is cleared.' }), $t0)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'fix-clock'; state = 'start'; note = '' }), $t0)
+        [SelfTest]::Eq('a repair made on the way sits right below the check', $a.Steps[1].Id, 'fix-dns')
+        [SelfTest]::Eq('...the next one below it', $a.Steps[2].Id, 'fix-clock')
+        [SelfTest]::Eq('...and the plan''s next step after them', $a.Steps[3].Id, 'clean')
+        [SelfTest]::Eq('a repair step gets its readable title', $a.Steps[1].Title, ([RepairCatalog]::Find('DNS')).Title)
+        $a.Apply([GuiSelfTest]::E('phase', @{ id = 'preflight'; state = 'note'; note = 'Checking this PC again' }), $t0)
+        [SelfTest]::Eq('back to the check when it says so', $a.PhaseId, 'preflight')
+
+        # what the window asks before repairs start
+        $o = [LaunchOptions]::new()
+        $o.Action = 'Repair'
+        [SelfTest]::Has('nothing ticked is a problem', ($o.Problems() -join ' '), 'Tick at least one')
+        $o.Fix = [string[]]@('WINHEALTH', 'DNS')
+        [SelfTest]::Eq('the ticked repairs make no problem', $o.Problems().Length, 0)
+        [SelfTest]::Check('repairs change the system', $o.ChangesSystem(), '')
+        [SelfTest]::Eq('the headline', $o.Headline(), 'Fix this PC')
+        $ask = $o.Confirmation()
+        [SelfTest]::Has('the question lists the repairs in run order', $ask, '1. Clear the network name cache')
+        [SelfTest]::Has('...with the time', $ask, '15 to 45 minutes')
+        [SelfTest]::Has('...the restart', $ask, 'restart at the end')
+        [SelfTest]::Has('...and to save work first', $ask, 'Save your work')
+        $args1 = ' ' + ($o.ToArgs('x.ps1', '', '', '', 0) -join ' ') + ' '
+        [SelfTest]::Has('arguments: repair mode', $args1, ' -Mode Repair ')
+        [SelfTest]::Has('arguments: the ticked repairs', $args1, ' -Fix WINHEALTH,DNS ')
+        $o.Fix = [string[]]@('OFFICEQUICK')
+        $o.OpenApps = [string[]]@('Word')
+        [SelfTest]::Has('Office''s repair names the open apps it closes', $o.Confirmation(), 'Open now: Word')
+        $o.Fix = [string[]]@('DNS')
+        [SelfTest]::Lacks('...other repairs do not close Office', $o.Confirmation(), 'Open now')
+        $o.Fix = [string[]]@()
+        $o.Demo = 'Fixes'
+        [SelfTest]::Eq('a repair demo needs nothing ticked', $o.Problems().Length, 0)
+        $d = [LaunchOptions]::new()
+        $d.Action = 'Diagnose'
+        [SelfTest]::Has('the check says it lists what can be fixed', $d.Summary(), 'what OfficeRescue can fix')
+        [SelfTest]::Has('Fix Office says it fixes small problems first', ([LaunchOptions]::new()).Confirmation(), 'fix small problems')
+    }
+
     static [void] TestDrawing() {
         [Ui]::Step('Drawing helpers (heartbeat trace, icon, markup)')
         $pts = [Heartbeat]::Points(0.0, 1.0, 200.0, 56.0, 100)
@@ -10989,11 +13617,15 @@ class GuiSelfTest {
             try { [void][xml][GuiXaml]::StepRow($st) } catch { $ok = $false }
             [SelfTest]::Check('step row "' + $st + '" is well-formed', $ok, '')
         }
-        foreach ($tone in @('info', 'warn', 'bad')) {
+        foreach ($tone in @('info', 'warn', 'bad', 'good')) {
             $ok = $true
             try { [void][xml][GuiXaml]::FindingCard($tone) } catch { $ok = $false }
             [SelfTest]::Check('finding card "' + $tone + '" is well-formed', $ok, '')
         }
+        $fr = $null
+        try { $fr = [xml][GuiXaml]::FixRow() } catch { $fr = $null }
+        [SelfTest]::Check('the "can fix" row is well-formed', ($null -ne $fr), '')
+        if ($null -ne $fr) { [SelfTest]::Eq('...a tick box holding three lines of text', $fr.DocumentElement.FirstChild.ChildNodes.Count, 3) }
         $ok = $true
         try { [void][xml][GuiXaml]::CauseCard() } catch { $ok = $false }
         [SelfTest]::Check('cause card is well-formed', $ok, '')
@@ -11083,7 +13715,24 @@ class GuiSelfTest {
             [SelfTest]::Eq('the "found a blocker" demo fails cleanly', $ctl2.Model.Outcome, 'failed')
             [SelfTest]::Check('...with a blocking finding', $ctl2.Model.HasBlockingFinding(), '')
             [SelfTest]::Check('...whose title names the problem', (@($ctl2.Model.Findings | Where-Object { $_.Title -like '*Segurazo*' }).Count -ge 1), '')
+            [SelfTest]::Check('...and the window is told what it can fix', (@($ctl2.Model.Offers | Where-Object { $_.Id -eq 'SERVICES' }).Count -eq 1), '')
+            [SelfTest]::Has('...and how to start that', $ctl2.Model.Next(), 'Fix the ticked problems')
             $ctl2.Dispose()
+
+            $viewF = [RecordingView]::new()
+            $ctlF = [GuiSelfTest]::NewController($viewF, $work)
+            $oF = [LaunchOptions]::new()
+            $oF.Action = 'Repair'
+            $oF.Demo = 'Fixes'
+            $oF.DemoFast = $true
+            [SelfTest]::Check('the repair demo starts', $ctlF.Launch($oF, [datetime]::Now), '')
+            [void][GuiSelfTest]::Drive($ctlF, 120)
+            [SelfTest]::Eq('the repair demo ends asking for a restart', $ctlF.Model.Outcome, 'restart')
+            [SelfTest]::Eq('...with one step per repair', $ctlF.Model.Steps.Count, 3)
+            [SelfTest]::Eq('...and one result per repair', $ctlF.Model.Fixes.Count, 3)
+            [SelfTest]::Eq('...every step ended ok', @($ctlF.Model.Steps | Where-Object { $_.State -ne 'ok' }).Count, 0)
+            [SelfTest]::Has('...and it says it was a demo', $ctlF.Model.Next(), 'This was a demo')
+            $ctlF.Dispose()
 
             $view3 = [RecordingView]::new()
             $ctl3 = [GuiSelfTest]::NewController($view3, $work)
@@ -11496,8 +14145,12 @@ class App {
         $diag = [Diagnoser]::new($ctx, $state)
         $diag.Run($false)
         $hyps = $diag.Hypotheses()
-        $next = $diag.Recommend($hyps)
+        $offers = [App]::OffersFor($ctx, $state, 'Diagnose')
+        $next = $diag.Recommend($hyps, $offers.Length)
         [App]::PrintSummary($ctx, $hyps, $next)
+        [App]::PublishOffers($ctx, $offers)
+        $health = $diag.OfficeHealth()
+        [EventBus]::Emit('health', @{ office = $health; blockers = [int]@($ctx.Report.Blockers()).Count })
         $paths = [App]::WriteReports($ctx, $hyps, $next)
         [Ui]::Line('', '')
         if ($paths.Length -ge 2) {
@@ -11505,8 +14158,153 @@ class App {
             [Ui]::Info('Machine-readable copy: ' + $paths[1])
         }
         [EventBus]::Phase('diagnose', 'ok', 'Report saved')
-        $ctx.ResultMessage = 'The health report is ready.'
+        $ctx.ResultMessage = [App]::CheckHeadline($ctx, $health, $offers.Length)
+        $rc = [int][ExitCode]::Success
+        # someone at the keyboard (the text menu, or -Mode Diagnose in a console) can fix right away
+        if ($ctx.Interactive -and (-not [EventBus]::Enabled) -and $offers.Length -gt 0 -and $ctx.IsAdmin -and (-not $failure)) {
+            $ticked = [System.Collections.Generic.List[string]]::new()
+            foreach ($o in $offers) { if ($o.Ticked) { $ticked.Add($o.Id) } }
+            if ($ticked.Count -gt 0) {
+                [Ui]::Line('', '')
+                if ([Ui]::Confirm('Fix the ticked problems now (' + ($ticked.ToArray() -join ', ') + ')?', $false, $true)) {
+                    $ctx.Fix = ($ticked.ToArray() -join ',')
+                    $lock = [object]'none'
+                    if (-not $ctx.DryRun) { $lock = [App]::TakeEngineLock() }
+                    if ($null -eq $lock) {
+                        [Ui]::Fail('Another OfficeRescue run is already working on this PC. When it has finished: .\OfficeRescue.ps1 -Mode Repair -Fix ' + $ctx.Fix)
+                    }
+                    else {
+                        $keep = $ctx.ResultMessage
+                        $askedAlready = $ctx.Yes
+                        $ctx.Yes = $true
+                        try { $rc = [App]::Repair($ctx) }
+                        finally {
+                            $ctx.Yes = $askedAlready
+                            [App]::ReleaseEngineLock($lock)
+                        }
+                        if ([string]::IsNullOrEmpty($ctx.ResultMessage)) { $ctx.ResultMessage = $keep }
+                    }
+                }
+            }
+        }
+        return $rc
+    }
+
+    # One line for the end of a check: the verdict, and whether OfficeRescue can fix things.
+    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable) {
+        $b = @($ctx.Report.Blockers()).Count
+        $fix = ''
+        if ($fixable -eq 1) { $fix = ' OfficeRescue can fix 1 problem for you: see below.' }
+        elseif ($fixable -gt 1) { $fix = ' OfficeRescue can fix ' + [string]$fixable + ' problems for you: see below.' }
+        if ($b -gt 0) { return ([string]$b + ' problem(s) would stop an Office install.' + $fix) }
+        if ($health -eq 'healthy') {
+            if ($fixable -gt 0) { return ('Office is installed and looks healthy.' + $fix) }
+            return 'Office is installed and looks healthy. Nothing needs fixing.'
+        }
+        if ($health -eq 'broken') { return ('Office on this PC is damaged or half removed. Next: Fix Office for me.' + $fix) }
+        return ('No Office is installed yet. Next: Fix Office for me.' + $fix)
+    }
+
+    # The repairs that answer what the checks found. They are kept in the report and shown to the person.
+    static [RepairInfo[]] OffersFor([Ctx]$ctx, [OfficeState]$state, [string]$mode) {
+        $office = ''
+        if ($state.C2RProducts.Count -gt 0 -and $state.ClientExeExists) { $office = 'c2r' }
+        $managed = $false
+        try { $managed = [RepairCatalog]::IsManaged() } catch { $managed = $false }
+        $offers = [RepairCatalog]::Offers([object[]]$ctx.Report.Findings.ToArray(), $office, $mode, $managed, $ctx.Freeable, $ctx.Recycle)
+        $ctx.Report.Offers = $offers
+        return $offers
+    }
+
+    static [void] PublishOffers([Ctx]$ctx, [RepairInfo[]]$offers) { [RepairCatalog]::Publish($ctx, $offers) }
+
+    # The quick, harmless repairs "Fix Office for me" makes by itself on its way.
+    static [string[]] QuickFixIds([Ctx]$ctx, [OfficeState]$state) {
+        $ids = [System.Collections.Generic.List[string]]::new()
+        foreach ($o in [App]::OffersFor($ctx, $state, 'Auto')) { if ($o.Quick) { $ids.Add($o.Id) } }
+        return $ids.ToArray()
+    }
+
+    static [int] Repair([Ctx]$ctx) {
+        if (-not [App]::RequireAdmin($ctx)) { $ctx.ResultMessage = 'This needs administrator rights.'; return [int][ExitCode]::Usage }
+        [Ui]::Head('Fix this PC')
+        $unknown = [System.Collections.Generic.List[string]]::new()
+        $ids = [RepairCatalog]::Parse($ctx.Fix, $unknown)
+        if ($unknown.Count -gt 0) {
+            [Ui]::Fail('Unknown repair(s): ' + ($unknown.ToArray() -join ', ') + '. Known: ' + ([RepairCatalog]::Ids() -join ', '))
+            $ctx.ResultMessage = 'Unknown repair: ' + ($unknown.ToArray() -join ', ') + '.'
+            return [int][ExitCode]::Usage
+        }
+        if ($ids.Length -eq 0) {
+            [Ui]::Fail('Nothing to fix was chosen. Use -Fix with one or more of: ' + ([RepairCatalog]::Ids() -join ', '))
+            $ctx.ResultMessage = 'Nothing to fix was chosen.'
+            return [int][ExitCode]::Usage
+        }
+        $list = [System.Collections.Generic.List[RepairInfo]]::new()
+        foreach ($id in $ids) { $list.Add([RepairCatalog]::Find($id)) }
+        foreach ($l in [RepairCatalog]::Describe($list.ToArray())) { if ($l) { [Ui]::Info($l) } }
+        if (-not [Ui]::Confirm('Start these repairs?', $ctx.Yes, $ctx.Interactive)) {
+            $ctx.ResultMessage = 'Nothing was changed.'
+            return [int][ExitCode]::Cancelled
+        }
+        $outs = ([Repairer]::new($ctx)).Run($ids)
+        $state = [OfficeState]::new($ctx)
+        $state.Refresh()
+        $health = [Diagnoser]::Health($state, $ctx.Report)
+        [EventBus]::Emit('health', @{ office = $health; blockers = 0 })
+        $good = 0
+        $bad = 0
+        $restart = $false
+        foreach ($o in $outs) {
+            if ($o.Good()) { $good++ } elseif ($o.State -ne 'skipped') { $bad++ }
+            if ($o.Restart) { $restart = $true }
+        }
+        [App]::WriteRepairReport($ctx, $outs, $health)
+        $next = ''
+        if ($health -ne 'healthy') { $next = 'Auto' }
+        if ($restart -and -not $ctx.DryRun) {
+            # after the restart the window says what comes next: Fix Office for me, or a new check to see it is fixed
+            $after = $next
+            if ($after.Length -eq 0) { $after = 'Diagnose' }
+            [ResumeNote]::Write($ctx.WorkDir, $after, 'repairs')
+        }
+        $msg = ''
+        if ($ctx.DryRun) { $msg = 'Preview finished. Nothing was changed.' }
+        elseif ($bad -eq 0) { $msg = 'All done: ' + [string]$good + ' repair(s) finished.' }
+        else { $msg = [string]$good + ' repair(s) worked, ' + [string]$bad + ' did not (see below).' }
+        if ($restart -and -not $ctx.DryRun) { $msg = $msg + ' Restart Windows to finish.' }
+        if ($next -eq 'Auto' -and -not $ctx.DryRun) {
+            if ($restart) { $msg = $msg + ' After the restart, open OfficeRescue again and choose "Fix Office for me".' }
+            else { $msg = $msg + ' Next: "Fix Office for me".' }
+        }
+        $ctx.ResultMessage = $msg
+        if ($bad -gt 0) { return [int][ExitCode]::Failed }
+        if ($restart -and -not $ctx.DryRun) { return [int][ExitCode]::RestartNeeded }
         return [int][ExitCode]::Success
+    }
+
+    # A short text file next to the other reports: what was repaired, and where the copies are.
+    static [void] WriteRepairReport([Ctx]$ctx, [RepairOutcome[]]$outs, [string]$health) {
+        if ([string]::IsNullOrEmpty($ctx.OutDir)) { return }
+        try {
+            $sb = [System.Text.StringBuilder]::new()
+            [void]$sb.AppendLine('OfficeRescue repair report  v' + $ctx.Version)
+            [void]$sb.AppendLine('generated: ' + [Fmt]::Iso([datetime]::Now))
+            [void]$sb.AppendLine('All identity data (user, host, SID, e-mail, IP, MAC, keys) is redacted. Review before sharing.')
+            [void]$sb.AppendLine('')
+            foreach ($o in $outs) {
+                [void]$sb.AppendLine('[' + $o.State.ToUpperInvariant() + '] ' + $o.Id + '  ' + $o.Title)
+                [void]$sb.AppendLine('       ' + $ctx.Redactor.RedactText($o.Message))
+            }
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('Office on this PC afterwards: ' + $health)
+            if ($ctx.Log.Path) { [void]$sb.AppendLine('Log: ' + $ctx.Redactor.RedactText($ctx.Log.Path)) }
+            $path = [EnvUtil]::Join($ctx.OutDir, 'OfficeRescue-repairs-' + $ctx.Stamp + '.txt')
+            [System.IO.File]::WriteAllText($path, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+            [Ui]::Ok('Repair report saved: ' + $path)
+            [EventBus]::Emit('report', @{ txt = $path; json = '' })
+        }
+        catch { [Ui]::Warn('Could not write the repair report: ' + $_.Exception.Message) }
     }
 
     static [void] DiagnoseAfterFailure([Ctx]$ctx, [string]$what) {
@@ -11543,20 +14341,46 @@ class App {
         [Ui]::Head('Verify: is Office really installed?')
         [EventBus]::Phase('verify', 'start', 'Checking the installed apps')
         $state = [OfficeState]::new($ctx)
+        # "Check and repair my Office" on its own: the services and Office checks decide which repairs to offer
+        $standalone = ($ctx.Mode -eq 'Verify')
+        if ($standalone) {
+            [App]::NewReport($ctx)
+            ([ServicesCheck]::new($ctx)).Execute()
+            ([OfficeCheck]::new($ctx, $state)).Execute()
+        }
         $v = [Verifier]::new($ctx, $state)
         $res = $v.Run($plan)
         foreach ($l in $res.Lines) { [Ui]::Ok($l) }
         foreach ($n in $res.Notes) { [Ui]::Info($n) }
         foreach ($p in $res.Problems) { [Ui]::Fail($p) }
+        $offers = [RepairInfo[]]@()
+        if ($standalone) {
+            [App]::PrintFindings($ctx.Report)
+            $offers = [App]::OffersFor($ctx, $state, 'Verify')
+            if (-not $res.Ok) {
+                foreach ($o in $offers) {
+                    if ($o.Id -eq 'OFFICEQUICK') { $o.Ticked = $true; $o.Reason = 'Office problems found: ' + ($res.Problems -join ' ') }
+                }
+            }
+            [App]::PublishOffers($ctx, $offers)
+            [EventBus]::Emit('health', @{ office = [Diagnoser]::Health($state, $ctx.Report); blockers = 0 })
+        }
         if ($res.Ok) {
             [Ui]::Ok('Everything expected is installed.')
             [Ui]::Info('Open Excel and activate under File > Account. This tool never activates anything.')
             [EventBus]::Phase('verify', 'ok', 'Everything expected is installed')
-            $ctx.ResultMessage = 'Office is installed. Open Word or Excel and sign in (or enter your licence) to activate it.'
+            if ($standalone) { $ctx.ResultMessage = 'Everything you chose is installed. If an Office app still crashes or will not open, tick a repair below and press "Fix the ticked problems".' }
+            else { $ctx.ResultMessage = 'Office is installed. Open Word or Excel and sign in (or enter your licence) to activate it.' }
             return [int][ExitCode]::Success
         }
         [EventBus]::Phase('verify', 'fail', 'Something is missing')
-        $ctx.ResultMessage = 'The install finished but this is missing: ' + ($res.Problems -join ' ')
+        if ($standalone) {
+            $quick = $false
+            foreach ($o in $offers) { if ($o.Id -eq 'OFFICEQUICK') { $quick = $true } }
+            if ($quick) { $ctx.ResultMessage = 'Something is wrong with Office: ' + ($res.Problems -join ' ') + ' Microsoft''s Quick Repair usually puts it right: it is ticked below.' }
+            else { $ctx.ResultMessage = 'Something is wrong with Office: ' + ($res.Problems -join ' ') + ' Office''s own repair tool is not there, so choose "Fix Office for me".' }
+        }
+        else { $ctx.ResultMessage = 'The install finished but this is missing: ' + ($res.Problems -join ' ') }
         return [int][ExitCode]::Failed
     }
 
@@ -11613,14 +14437,30 @@ class App {
         [Ui]::Step('Preflight checks')
         [EventBus]::Phase('preflight', 'start', 'Checking this PC before changing anything')
         $diag.Run($true)
+        # small, harmless problems (a service switched off, the clock, a dead proxy) are fixed on the way
+        $quick = [App]::QuickFixIds($ctx, $state)
+        if ($quick.Length -gt 0) {
+            if ($ctx.DryRun) { [Ui]::Info('[dry-run] would fix first: ' + ($quick -join ', ')) }
+            else {
+                [Ui]::Step('Fixing small problems first')
+                [EventBus]::Phase('preflight', 'note', 'Fixing small problems first')
+                [void]([Repairer]::new($ctx)).Run($quick)
+                [App]::NewReport($ctx)
+                [EventBus]::Phase('preflight', 'note', 'Checking this PC again')
+                $diag.Run($true)
+            }
+        }
         [App]::PrintFindings($ctx.Report)
         $blockers = @($ctx.Report.Blockers())
         if ($blockers.Count -gt 0 -and (-not $ctx.Force)) {
             $hyps = $diag.Hypotheses()
-            $next = $diag.Recommend($hyps)
+            $offers = [App]::OffersFor($ctx, $state, 'Auto')
+            $next = $diag.Recommend($hyps, $offers.Length)
             [Ui]::Line('', '')
             [Ui]::Fail('Stopping before any change: ' + [string]$blockers.Count + ' blocking problem(s) found (add -Force to try anyway).')
             [Ui]::Info($next)
+            [App]::PublishOffers($ctx, $offers)
+            [EventBus]::Emit('health', @{ office = $diag.OfficeHealth(); blockers = [int]$blockers.Count })
             $paths = [App]::WriteReports($ctx, $hyps, $next)
             if ($paths.Length -ge 2) { [Ui]::Info('Preflight report: ' + $paths[0]) }
             [EventBus]::Phase('preflight', 'fail', ([string]$blockers.Count + ' problem(s) block the install'))
@@ -11669,11 +14509,11 @@ class App {
             $agg = 'off'
             if ($ctx.Aggressive) { $agg = 'ON' }
             [Ui]::Head('OfficeRescue ' + $ctx.Version + ' - main menu')
-            [Ui]::Line('  [1] Diagnose          safe, read-only health report (start here)', 'White')
+            [Ui]::Line('  [1] Check and fix     health report, then fix what it can (start here)', 'White')
             [Ui]::Line('  [2] Auto              clean old Office, install, verify', 'White')
             [Ui]::Line('  [3] Clean             remove Office the official way', 'White')
             [Ui]::Line('  [4] Install           install Word, Excel and PowerPoint only', 'White')
-            [Ui]::Line('  [5] Verify            check that the apps are installed', 'White')
+            [Ui]::Line('  [5] Check my Office   check the apps and offer Office''s own repair', 'White')
             [Ui]::Line('  [6] Scan a template   which Office version does an Excel file need?', 'White')
             [Ui]::Line('  [7] Self-test         check the tool itself (changes nothing)', 'White')
             [Ui]::Line('  [D] Dry run: ' + $dry + '     [A] Aggressive cleanup: ' + $agg + '     [0] Quit', 'Gray')
@@ -11711,6 +14551,11 @@ class App {
             'Install' { [EventBus]::Plan([string[]]@('download|Download Office', 'install|Install Office', 'verify|Check the result')) }
             'Clean' { [EventBus]::Plan([string[]]@('clean|Remove old Office')) }
             'Diagnose' { [EventBus]::Plan([string[]]@('diagnose|Check this PC')) }
+            'Repair' {
+                $steps = [System.Collections.Generic.List[string]]::new()
+                foreach ($id in [RepairCatalog]::Parse($ctx.Fix, $null)) { $steps.Add('fix-' + $id.ToLowerInvariant() + '|' + ([RepairCatalog]::Find($id)).Title) }
+                if ($steps.Count -gt 0) { [EventBus]::Plan($steps.ToArray()) }
+            }
             'Verify' { [EventBus]::Plan([string[]]@('verify|Check the result')) }
             'ScanTemplate' { [EventBus]::Plan([string[]]@('scan|Read the Excel file')) }
         }
@@ -11752,10 +14597,10 @@ class App {
         $lock = $null
         if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun) -and $ctx.WorkProblem) {
             [Ui]::Fail($ctx.WorkProblem)
-            $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Only check this PC" and send the report.'
+            $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Check and fix this PC" and send the report.'
             return [int][ExitCode]::Failed
         }
-        if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
+        if ((@('Auto', 'Clean', 'Install', 'Repair') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
             $lock = [App]::TakeEngineLock()
             if ($null -eq $lock) {
                 [Ui]::Fail('Another OfficeRescue run is already working on this PC. Wait for it to finish (or close its window), then try again.')
@@ -11769,6 +14614,7 @@ class App {
                 'GuiCheck' { $code = ([GuiCheck]::new($ctx)).Run() }
                 'Menu' { $code = [App]::Menu($ctx) }
                 'Diagnose' { $code = [App]::Diagnose($ctx, '') }
+                'Repair' { $code = [App]::Repair($ctx) }
                 'Clean' { $code = [App]::Clean($ctx) }
                 'Install' { $code = [App]::Install($ctx) }
                 'Auto' { $code = [App]::Auto($ctx) }
@@ -11916,6 +14762,7 @@ try {
         $main.Apps = $Apps
         $main.AddOns = $AddOns
         $main.TemplatePath = $TemplatePath
+        $main.Fix = $Fix
         $main.StallMinutes = $StallMinutes
         $main.MaxAttempts = $MaxAttempts
         $main.Demo = $Demo

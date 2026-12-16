@@ -15,6 +15,8 @@ class LaunchOptions {
     [bool] $Force = $false
     [string] $Demo = ''
     [bool] $DemoFast = $false
+    # Repair: the repair ids that were ticked
+    [string[]] $Fix = @()
     # what "Choose for me" means on this PC (see OwnedOffice), and what is there now
     [string] $AutoProduct = 'M365-Home'
     [string] $AutoSource = ''
@@ -25,9 +27,10 @@ class LaunchOptions {
         switch ($this.Action) {
             'Auto' { return 'Fix Office' }
             'Diagnose' { return 'Check this PC' }
+            'Repair' { return 'Fix this PC' }
             'Clean' { return 'Remove Office' }
             'Install' { return 'Install Office' }
-            'Verify' { return 'Check the Office install' }
+            'Verify' { return 'Check my Office' }
             'ScanTemplate' { return 'Check an Excel file' }
         }
         return 'Run'
@@ -37,7 +40,19 @@ class LaunchOptions {
 
     [bool] ChangesSystem() {
         if ($this.IsDemo() -or $this.DryRun) { return $false }
-        return (@('Auto', 'Clean', 'Install') -contains $this.Action)
+        return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action)
+    }
+
+    # The ticked repairs, in the order they run.
+    [RepairInfo[]] FixList() {
+        $out = [System.Collections.Generic.List[RepairInfo]]::new()
+        foreach ($id in [RepairCatalog]::Parse(($this.Fix -join ','), $null)) { $out.Add([RepairCatalog]::Find($id)) }
+        return $out.ToArray()
+    }
+
+    [bool] FixesOffice() {
+        foreach ($r in $this.FixList()) { if ($r.Id -like 'OFFICE*') { return $true } }
+        return $false
     }
 
     [bool] NeedsApps() { return (@('Auto', 'Install', 'Verify') -contains $this.Action) }
@@ -74,18 +89,23 @@ class LaunchOptions {
         if ($this.IsDemo()) { return 'Plays a scripted demo. Nothing on this PC is changed.' }
         $what = ''
         switch ($this.Action) {
-            'Auto' { $what = 'Check this PC, remove the old Office if there is one, install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', then check the result.' }
-            'Diagnose' { $what = 'Collect a health report about Windows, hardware, security software and Office. Nothing is changed.' }
+            'Auto' { $what = 'Check this PC (and fix small problems), remove the old Office if there is one, install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', then check the result.' }
+            'Diagnose' { $what = 'Check Windows, the disk, the network, security software and Office, and list what OfficeRescue can fix. Nothing is changed until you say yes.' }
+            'Repair' {
+                $names = [System.Collections.Generic.List[string]]::new()
+                foreach ($r in $this.FixList()) { $names.Add($r.Title) }
+                $what = 'Fix: ' + ($names.ToArray() -join ', ') + '.'
+            }
             'Clean' { $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.' }
             'Install' { $what = 'Install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', without removing anything first.' }
-            'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed and start.' }
+            'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed, and offer Microsoft''s own repair for Office.' }
             'ScanTemplate' { $what = 'Read the Excel file and report the Office version it needs.' }
         }
         if ($this.DryRun -and $this.ChangesSystemIgnoringPreview()) { $what = 'Preview only: ' + $what + ' (nothing will really be changed)' }
         return $what
     }
 
-    hidden [bool] ChangesSystemIgnoringPreview() { return (@('Auto', 'Clean', 'Install') -contains $this.Action) }
+    hidden [bool] ChangesSystemIgnoringPreview() { return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action) }
 
     [string[]] Problems() {
         $p = [System.Collections.Generic.List[string]]::new()
@@ -106,6 +126,7 @@ class LaunchOptions {
             if (-not [System.IO.File]::Exists($this.TemplatePath)) { $p.Add('The Excel file was not found: ' + $this.TemplatePath) }
         }
         if ($this.Action -eq 'ScanTemplate' -and [string]::IsNullOrWhiteSpace($this.TemplatePath)) { $p.Add('Choose the Excel file to check.') }
+        if ($this.Action -eq 'Repair' -and $this.FixList().Length -eq 0 -and -not $this.IsDemo()) { $p.Add('Tick at least one problem to fix.') }
         return $p.ToArray()
     }
 
@@ -114,8 +135,16 @@ class LaunchOptions {
         if (-not $this.ChangesSystem()) { return '' }
         $lines = [System.Collections.Generic.List[string]]::new()
         $lines.Add('OfficeRescue is about to:')
+        if ($this.Action -eq 'Repair') {
+            foreach ($l in [RepairCatalog]::Describe($this.FixList())) { $lines.Add($l) }
+            foreach ($w in $this.Warnings()) { $lines.Add(''); $lines.Add($w) }
+            $lines.Add('')
+            $lines.Add('Save your work and close your programs first. Keep the PC plugged in and do not turn it off while it works.')
+            $lines.Add('Copies are kept of every setting that is changed.')
+            return ($lines.ToArray() -join [Environment]::NewLine)
+        }
         $n = 1
-        if ($this.Action -eq 'Auto') { $lines.Add('  ' + [string]$n + '. Check this PC for problems that would stop an install'); $n++ }
+        if ($this.Action -eq 'Auto') { $lines.Add('  ' + [string]$n + '. Check this PC, and fix small problems that would stop an install (switched-off services, the clock, network settings)'); $n++ }
         if ($this.Action -eq 'Auto' -or $this.Action -eq 'Clean') {
             $lines.Add('  ' + [string]$n + '. Remove the Microsoft Office that is on this PC (your documents are not touched)'); $n++
         }
@@ -140,6 +169,12 @@ class LaunchOptions {
     [string[]] Warnings() {
         $w = [System.Collections.Generic.List[string]]::new()
         if (-not $this.ChangesSystem()) { return $w.ToArray() }
+        if ($this.Action -eq 'Repair') {
+            if ($this.FixesOffice() -and $this.OpenApps.Length -gt 0) {
+                $w.Add('Open now: ' + ($this.OpenApps -join ', ') + '. Office''s repair closes them, and anything not saved in them is lost. Save your work first.')
+            }
+            return $w.ToArray()
+        }
         $removes = (@('Auto', 'Clean') -contains $this.Action)
         if ($removes -and $this.OpenApps.Length -gt 0) {
             $w.Add('Open now: ' + ($this.OpenApps -join ', ') + '. OfficeRescue closes them, and anything not saved in them is lost. Save your work first.')
@@ -177,6 +212,7 @@ class LaunchOptions {
         if (-not [string]::IsNullOrWhiteSpace($this.Language)) { $a.Add('-Language'); $a.Add(([string]$this.Language -replace '\s', '')) }
         if (-not [string]::IsNullOrWhiteSpace($this.Architecture)) { $a.Add('-Architecture'); $a.Add($this.Architecture) }
         if (-not [string]::IsNullOrWhiteSpace($this.TemplatePath)) { $a.Add('-TemplatePath'); $a.Add($this.TemplatePath) }
+        if ($this.Fix.Length -gt 0) { $a.Add('-Fix'); $a.Add(($this.Fix -join ',')) }
         if ($this.DryRun) { $a.Add('-DryRun') }
         if ($this.KeepSource) { $a.Add('-KeepSource') }
         if ($this.Deep) { $a.Add('-Deep') }
@@ -400,7 +436,9 @@ class GuiController {
             return $false
         }
         if ($o.ChangesSystem() -and (-not $this.Ctx.IsAdmin)) {
-            $this.View.Notify('Administrator rights needed', 'Removing or installing Office needs administrator rights. Close this window, start OfficeRescue again and answer Yes when Windows asks.')
+            $what = 'Removing or installing Office needs administrator rights.'
+            if ($o.Action -eq 'Repair') { $what = 'Fixing these problems needs administrator rights.' }
+            $this.View.Notify('Administrator rights needed', ($what + ' Close this window, start OfficeRescue again and answer Yes when Windows asks.'))
             return $false
         }
         if ($o.ChangesSystem() -and [EnvUtil]::OnWindows()) {
@@ -492,6 +530,7 @@ class GuiController {
         if (-not $this.Running()) { return }
         if ($this.Model.CancelAsked) { return }
         $q = 'Stopping in the middle of an install can leave Office half-installed. OfficeRescue can clean that up the next time it runs. Stop now?'
+        if ($this.Model.Action -eq 'Repair') { $q = 'The repair that is running now is left to finish (stopping Windows'' own repair tools half way can damage Windows). The repairs after it are skipped. Stop after this one?' }
         if (-not $this.View.Confirm('Stop OfficeRescue?', $q, 'Stop', 'Keep going')) { return }
         $this.AskStop($now)
     }
@@ -506,6 +545,7 @@ class GuiController {
     [bool] CanClose([datetime]$now) {
         if (-not $this.Running()) { return $true }
         $q = 'OfficeRescue is still working. If you close the window now it stops the work, and Office may be left half-installed. Close anyway?'
+        if ($this.Model.Action -eq 'Repair') { $q = 'OfficeRescue is still repairing. If you close the window now, the repair that is running finishes in the background and the rest are skipped. Close anyway?' }
         if (-not $this.View.Confirm('Close OfficeRescue?', $q, 'Close', 'Keep going')) { return $false }
         $this.AskStop($now)
         $deadline = [datetime]::Now.AddSeconds(8)
@@ -519,6 +559,19 @@ class GuiController {
             $this.Conclude([datetime]::Now)
         }
         return $true
+    }
+
+    # Runs the repairs ticked on the result page of a check.
+    [bool] LaunchFixes([string[]]$ids, [datetime]$now) {
+        $o = [LaunchOptions]::new()
+        if ($null -ne $this.Last) {
+            $o.Apps = $this.Last.Apps
+            $o.Language = $this.Last.Language
+            $o.Product = $this.Last.Product
+        }
+        $o.Action = 'Repair'
+        $o.Fix = $ids
+        return $this.Launch($o, $now)
     }
 
     [bool] Retry([datetime]$now, [bool]$force) {

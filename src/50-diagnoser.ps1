@@ -83,7 +83,7 @@ class Diagnoser {
         $r.Add([HypothesisRule]::new('H-HARDWARE',
                 'Possible hardware or resource trouble (disk, memory, heat, a slow drive). Old events in the log are only a hint, not proof that this is why the install fails.',
                 'Back up important files first if any disk, SMART, WHEA or blue-screen finding is present. Software cannot fix hardware faults: test RAM, check the drive, clean the fans. For a merely slow PC run the install with -Silent, close everything else and allow a few hours.',
-                [string[]]@('HW.DISK.HEALTH=50', 'HW.DISK.SMART=50', 'HW.DISK.SPEED=40', 'EVT.WHEA=30', 'EVT.DISKIO=25', 'EVT.BUGCHECK=20', 'PERF.DISK=20', 'PERF.MEM=20', 'HW.RAM.LOW=25', 'HW.DISK.HDD=15', 'HW.TEMP.HIGH=15', 'HW.VOLUME.DIRTY=20', 'EVT.NTFS=20', 'EVT.KERNELPOWER=8', 'PERF.CPU=10')))
+                [string[]]@('HW.DISK.HEALTH=50', 'HW.DISK.SMART=50', 'HW.DISK.SPEED=40', 'EVT.WHEA=30', 'EVT.DISKIO=25', 'EVT.DISKRETRY=10', 'EVT.BUGCHECK=20', 'PERF.DISK=20', 'PERF.MEM=20', 'HW.RAM.LOW=25', 'HW.DISK.HDD=15', 'HW.TEMP.HIGH=15', 'HW.VOLUME.DIRTY=20', 'EVT.NTFS=20', 'EVT.KERNELPOWER=8', 'PERF.CPU=10')))
         $r.Add([HypothesisRule]::new('H-BUSY',
                 'Windows Installer or Windows Update is busy, or a restart is pending',
                 'Do a real restart (not Shut down with Fast Startup), let Windows Update finish, then re-run.',
@@ -140,19 +140,45 @@ class Diagnoser {
         return $sorted
     }
 
-    # One plain sentence telling the technician what to do next.
-    [string] Recommend([object[]]$hyps) {
-        $blockers = $this.Ctx.Report.Blockers()
-        if ($blockers.Count -gt 0) {
-            return ('Fix the ' + [string]$blockers.Count + ' item(s) marked [blocks install] first (the report says how), then run -Mode Diagnose again. Installing now would most likely fail the same way.')
+    # 'healthy' (installed and nothing wrong with it that needs a reinstall), 'broken' (damaged or half
+    # removed) or 'none' (no trace of Office at all). Problems a repair can fix without a reinstall, such as a
+    # disabled service or an old update source, do not make an Office broken.
+    static [string] Health([OfficeState]$s, [Report]$rep) {
+        if (-not $s.HasOffice()) { return 'none' }
+        $fatal = @('OFFICE.ARP.BROKEN', 'OFFICE.C2R.CLIENT.MISSING', 'OFFICE.C2R.SVC.MISSING', 'OFFICE.MSI.ORPHAN', 'OFFICE.MIXED')
+        foreach ($f in $rep.Findings) {
+            if ([int]$f.Severity -ge 2 -and ($fatal -contains $f.Id)) { return 'broken' }
         }
+        if (-not $s.IsInstalled()) { return 'broken' }
+        if ($s.C2RProducts.Count -gt 0 -and ((-not $s.ClientExeExists) -or (-not $s.SvcExists))) { return 'broken' }
+        if ($s.C2RProducts.Count -eq 0 -and (-not $s.HasMsiOffice())) { return 'broken' }
+        return 'healthy'
+    }
+
+    [string] OfficeHealth() { return [Diagnoser]::Health($this.State, $this.Ctx.Report) }
+
+    # One plain sentence telling the person what to do next. $fixable: how many repairs OfficeRescue offers.
+    [string] Recommend([object[]]$hyps, [int]$fixable) {
         $hw = 0
         foreach ($h in $hyps) { if ($h.Id -eq 'H-HARDWARE') { $hw = [int]$h.Score } }
         $tail = ''
         if ($hw -ge 40) { $tail = ' Disk or hardware warnings are present: back up important files before doing anything heavy.' }
-        if ($this.State.HasOffice()) {
-            return ('Start the automatic fix (choose "Fix Office for me" in the window, or use -Mode Auto): it removes the leftover Office the official way, then installs the apps you chose.' + $tail)
+        $offer = ''
+        if ($fixable -gt 0) { $offer = ' OfficeRescue can fix ' + [string]$fixable + ' problem(s) for you: see "What OfficeRescue can fix" (in the window: tick them and press "Fix the ticked problems").' }
+        $blockers = $this.Ctx.Report.Blockers()
+        if ($blockers.Count -gt 0) {
+            return ('Fix the ' + [string]$blockers.Count + ' problem(s) marked [blocks install] first, then check this PC again. Installing now would most likely fail the same way.' + $offer + $tail)
         }
-        return ('Start the automatic fix (choose "Fix Office for me" in the window, or use -Mode Auto): no Office leftovers were found, so a clean install can start.' + $tail)
+        switch ($this.OfficeHealth()) {
+            'healthy' {
+                return ('Office is installed and looks healthy, so there is nothing to reinstall. If an Office app crashes or will not open, choose "Check and repair my Office" (or -Mode Verify).' + $offer + $tail)
+            }
+            'broken' {
+                return ('Office on this PC is damaged or half removed. Choose "Fix Office for me" (or -Mode Auto): it removes it the official way, then installs the apps you choose.' + $offer + $tail)
+            }
+        }
+        return ('No Office is installed. Choose "Fix Office for me" (or -Mode Auto) to install it.' + $offer + $tail)
     }
+
+    [string] Recommend([object[]]$hyps) { return $this.Recommend($hyps, 0) }
 }

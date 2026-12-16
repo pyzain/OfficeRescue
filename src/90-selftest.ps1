@@ -382,7 +382,7 @@ class SelfTest {
         $netSeen = $false
         foreach ($x in $hyps) { if ($x.Id -eq 'H-NETWORK') { $netSeen = $true } }
         [SelfTest]::Check('informational findings do not count as evidence', (-not $netSeen), '')
-        [SelfTest]::Has('advice without blockers and without Office', $d.Recommend($hyps), 'no Office leftovers were found')
+        [SelfTest]::Has('advice without blockers and without Office', $d.Recommend($hyps), 'No Office is installed')
 
         [void]$c.Report.Add('PEND.REBOOT', 'Pending', [Severity]::Fail, 'restart pending', '', '', $true)
         [SelfTest]::Has('advice with a blocker', $d.Recommend(@($d.Hypotheses())), 'blocks install')
@@ -608,6 +608,271 @@ class SelfTest {
         }
     }
 
+    static [object] Found([string]$id, [Severity]$sev) {
+        return [Finding]::new($id, 'Test', $sev, ('title of ' + $id), '', '', $false)
+    }
+
+    # repairs: what is offered for what, in which order, and the pure helpers behind the repairs
+    static [void] TestRepairs() {
+        [Ui]::Step('Repairs: what OfficeRescue offers to fix, and how it reads the tools it runs')
+        $ids = [RepairCatalog]::Ids()
+        [SelfTest]::Eq('repair ids are unique', @($ids | Select-Object -Unique).Count, $ids.Length)
+        $complete = $true
+        foreach ($r in [RepairCatalog]::All()) {
+            if ($r.Title.Length -lt 5 -or $r.What.Length -lt 20 -or $r.Time.Length -lt 3 -or $r.Minutes -lt 1) { $complete = $false }
+        }
+        [SelfTest]::Check('every repair says what it does and how long it takes', $complete, '')
+        [SelfTest]::Eq('ids are found whatever the case', ([RepairCatalog]::Find('winhealth')).Id, 'WINHEALTH')
+        $unknown = [System.Collections.Generic.List[string]]::new()
+        $parsed = [RepairCatalog]::Parse('space, WINHEALTH;dns,,nonsense SPACE', $unknown)
+        [SelfTest]::Eq('the chosen repairs run in catalog order, each once', ($parsed -join ','), 'DNS,SPACE,WINHEALTH')
+        [SelfTest]::Eq('an unknown name is reported', ($unknown.ToArray() -join ','), 'nonsense')
+        [SelfTest]::Eq('Online Repair replaces Quick Repair when both are ticked', (([RepairCatalog]::Parse('OFFICEQUICK,OFFICEONLINE', $null)) -join ','), 'OFFICEONLINE')
+        [SelfTest]::Eq('nothing chosen is nothing to run', ([RepairCatalog]::Parse('', $null)).Length, 0)
+
+        $f = [object[]]@([SelfTest]::Found('SVC.MSI.DISABLED', [Severity]::Critical), [SelfTest]::Found('NET.CLOCK', [Severity]::Info), [SelfTest]::Found('INT.DISM', [Severity]::Fail), [SelfTest]::Found('NET.PROXY.DEAD', [Severity]::Fail))
+        $offers = [RepairCatalog]::Offers($f, '', 'Diagnose', $false, -1, -1)
+        $got = @($offers | ForEach-Object { $_.Id }) -join ','
+        [SelfTest]::Eq('the findings decide the offers, in run order', $got, 'SERVICES,PROXY,WINHEALTH')
+        [SelfTest]::Has('an offer says which problem it answers', $offers[0].Reason, 'title of SVC.MSI.DISABLED')
+        [SelfTest]::Check('a problem the repair answers is ticked', $offers[0].Ticked, '')
+        [SelfTest]::Lacks('an informational finding asks for nothing', $got, 'CLOCK')
+        $managed = @([RepairCatalog]::Offers($f, '', 'Diagnose', $true, -1, -1) | ForEach-Object { $_.Id }) -join ','
+        [SelfTest]::Lacks('a work or school PC is not offered a proxy change', $managed, 'PROXY')
+        [SelfTest]::Has('...but still gets the rest', $managed, 'WINHEALTH')
+        $space = @([RepairCatalog]::Offers([object[]]@(), '', 'Diagnose', $false, 3221225472, 50))
+        [SelfTest]::Eq('3 GB of old temporary files is offered, without a finding', $space.Count, 1)
+        [SelfTest]::Check('...but not ticked: it is optional', ($space.Count -eq 1 -and -not $space[0].Ticked), '')
+        [SelfTest]::Has('...and the size is named', $space[0].What, '3.0 GB')
+        [SelfTest]::Eq('little to clear is not offered', @([RepairCatalog]::Offers([object[]]@(), '', 'Diagnose', $false, 52428800, 50)).Count, 0)
+        $bin = @([RepairCatalog]::Offers([object[]]@(), '', 'Diagnose', $false, -1, 524288000))
+        [SelfTest]::Check('a full Recycle Bin is offered, never ticked', ($bin.Count -eq 1 -and $bin[0].Id -eq 'RECYCLE' -and -not $bin[0].Ticked), '')
+        $low = [object[]]@([SelfTest]::Found('HW.DISK.LOW', [Severity]::Fail))
+        $lowOffer = @([RepairCatalog]::Offers($low, '', 'Diagnose', $false, 1073741824, -1))
+        [SelfTest]::Check('a full disk ticks "Free up disk space"', ($lowOffer.Count -eq 1 -and $lowOffer[0].Ticked), '')
+        $crash = [object[]]@([SelfTest]::Found('EVT.OFFICECRASH', [Severity]::Warn))
+        [SelfTest]::Eq('Office''s repair needs Office''s own repair tool', @([RepairCatalog]::Offers($crash, '', 'Diagnose', $false, -1, -1)).Count, 0)
+        $office = @([RepairCatalog]::Offers($crash, 'c2r', 'Diagnose', $false, -1, -1) | ForEach-Object { $_.Id }) -join ','
+        [SelfTest]::Eq('crashing Office apps get Quick Repair, and Online Repair as the next step', $office, 'OFFICEQUICK,OFFICEONLINE')
+        $verify = @([RepairCatalog]::Offers([object[]]@(), 'c2r', 'Verify', $false, -1, -1))
+        [SelfTest]::Eq('"Check and repair my Office" always offers both repairs', $verify.Count, 2)
+        [SelfTest]::Check('...unticked while nothing is wrong', ((-not $verify[0].Ticked) -and (-not $verify[1].Ticked)), '')
+        $retry = [object[]]@([SelfTest]::Found('EVT.DISKRETRY', [Severity]::Warn))
+        $retryOffer = @([RepairCatalog]::Offers($retry, '', 'Diagnose', $false, -1, -1))
+        [SelfTest]::Eq('many disk retries offer the disk check', $retryOffer[0].Id, 'DRIVE')
+        [SelfTest]::Check('...unticked: retries alone are often the cable or a USB device', (-not $retryOffer[0].Ticked), '')
+        $ioErr = [object[]]@([SelfTest]::Found('EVT.DISKRETRY', [Severity]::Warn), [SelfTest]::Found('EVT.DISKIO', [Severity]::Fail))
+        [SelfTest]::Check('...but ticked when the drive also reported errors', (@([RepairCatalog]::Offers($ioErr, '', 'Diagnose', $false, -1, -1))[0]).Ticked, '')
+
+        $plan = [RepairCatalog]::Describe([RepairInfo[]]@([RepairCatalog]::Find('DNS'), [RepairCatalog]::Find('WINHEALTH')))
+        $text = $plan -join ' '
+        [SelfTest]::Has('the plan lists each repair with its time', $text, '2. Repair Windows system files (15 to 45 minutes)')
+        [SelfTest]::Has('...the total time', $text, 'up to about 46 minutes')
+        [SelfTest]::Has('...the restart at the end', $text, 'restart at the end')
+        [SelfTest]::Has('...the internet', $text, 'internet')
+        [SelfTest]::Has('...and the caution', $text, 'do not turn the PC off')
+
+        $o = [RepairOutcome]::new([RepairCatalog]::Find('DNS'))
+        [SelfTest]::Eq('a fixed repair is an ok step', ($o.Set('fixed', 'x')).StepState(), 'ok')
+        [SelfTest]::Eq('a part fix is a warning step', ($o.Set('partial', 'x')).StepState(), 'warn')
+        [SelfTest]::Check('a failed repair is not good', (-not ($o.Set('failed', 'x')).Good()), '')
+        [SelfTest]::Check('booked for the next restart counts as good', ($o.Set('scheduled', 'x')).Good(), '')
+
+        [SelfTest]::Eq('DISM progress bar', [LiveRun]::PercentIn('[=========                 62.3%                          ]'), 62.3)
+        [SelfTest]::Eq('chkdsk progress takes the total, the last number', [LiveRun]::PercentIn('Progress: 1 of 9 done; Stage: 26%; Total: 8%; ETA: 0:01:23'), 8)
+        [SelfTest]::Eq('sfc progress with a space', [LiveRun]::PercentIn('Verification 45 % complete.'), 45)
+        [SelfTest]::Eq('a comma decimal', [LiveRun]::PercentIn('12,5%'), 12.5)
+        [SelfTest]::Eq('no percentage', [LiveRun]::PercentIn('Windows Resource Protection did not find any integrity violations.'), -1)
+        [SelfTest]::Eq('a number above 100 is not progress', [LiveRun]::PercentIn('250%'), -1)
+
+        [SelfTest]::Eq('chkdsk 0: nothing to do', [Repairer]::DriveVerdict(0), 'clean')
+        [SelfTest]::Eq('chkdsk 1: fixed while running', [Repairer]::DriveVerdict(1), 'fixed')
+        [SelfTest]::Eq('chkdsk 3: book a repair at start-up', [Repairer]::DriveVerdict(3), 'schedule')
+        [SelfTest]::Eq('an unknown chkdsk code is a failure', [Repairer]::DriveVerdict(7), 'failed')
+        [SelfTest]::Check('DISM 0x800F081F means no repair source', [Repairer]::DismNoSource(-2146498529), '')
+        [SelfTest]::Check('DISM success is not a source problem', (-not [Repairer]::DismNoSource(0)), '')
+        $cbs = [string[]]@('2026-12-16 18:06:31, Info  CSI  00000008 [SR] Verifying 100 components', '2026-12-16 18:16:31, Info  CSI  00000009 [SR] Repairing corrupted file \??\C:\Windows\x.dll', '2026-12-16 18:16:32, Info  CSI  0000000a [SR] Repair complete')
+        [SelfTest]::Eq('sfc repaired files', [Repairer]::SfcVerdict($cbs), 'fixed')
+        [SelfTest]::Eq('sfc could not repair a file', [Repairer]::SfcVerdict([string[]]@('x [SR] Cannot repair member file [l:10]"a.dll"')), 'partial')
+        [SelfTest]::Eq('sfc found nothing', [Repairer]::SfcVerdict([string[]]@('x [SR] Verify complete', 'x [SR] Repairing 0 components', 'x [SR] Beginning Verify and Repair transaction', 'x [SR] Repair complete')), 'clean')
+        [SelfTest]::Eq('...components to repair means it repaired something', [Repairer]::SfcVerdict([string[]]@('x [SR] Verify complete', 'x [SR] Repairing 2 components', 'x [SR] Repair complete')), 'fixed')
+        [SelfTest]::Eq('no [SR] line: sfc did not check anything', [Repairer]::SfcVerdict([string[]]@()), 'unknown')
+        $bad = [NativeResult]::new()
+        $bad.Started = $true
+        $bad.ExitCode = 0
+        $bad.StdOut = 'WMI repository is INCONSISTENT'
+        [SelfTest]::Check('winmgmt "inconsistent" is understood', [Repairer]::WmiInconsistent($bad), '')
+        $bad.StdOut = 'WMI repository is consistent'
+        [SelfTest]::Check('winmgmt "consistent" is understood', (-not [Repairer]::WmiInconsistent($bad)), '')
+
+        # the hosts file: only the names Office needs are unblocked
+        [SelfTest]::Eq('blocking the Office download servers', [HostsFile]::Kind('0.0.0.0 officecdn.microsoft.com'), 'office')
+        [SelfTest]::Eq('blocking telemetry is a privacy choice', [HostsFile]::Kind('0.0.0.0 vortex.data.microsoft.com'), 'block')
+        [SelfTest]::Eq('a redirect', [HostsFile]::Kind('10.1.1.1 go.microsoft.com'), 'map')
+        [SelfTest]::Eq('a comment is nothing', [HostsFile]::Kind('# 0.0.0.0 officecdn.microsoft.com'), '')
+        [SelfTest]::Eq('other names are nothing', [HostsFile]::Kind('127.0.0.1 localhost'), '')
+        [SelfTest]::Check('sign-in is needed', [HostsFile]::Needed('login.microsoftonline.com'), '')
+        [SelfTest]::Check('a sub-name of the CDN is needed', [HostsFile]::Needed('a.officecdn.microsoft.com.edgesuite.net'), '')
+        [SelfTest]::Check('a look-alike name is not', (-not [HostsFile]::Needed('officecdn.microsoft.com.evil.example')), '')
+        $hosts = [HostsFile]::Unblock([string[]]@('# hosts', '127.0.0.1 localhost', '0.0.0.0 telemetry.microsoft.com officecdn.microsoft.com', '', '0.0.0.0 vortex.data.microsoft.com'), 'turned off by OfficeRescue')
+        [SelfTest]::Eq('the line count grows by one: the kept block moves to its own line', $hosts.Length, 6)
+        [SelfTest]::Eq('the Office line is commented out', $hosts[2], '# turned off by OfficeRescue: 0.0.0.0 telemetry.microsoft.com officecdn.microsoft.com')
+        [SelfTest]::Eq('the telemetry block on that line is kept', $hosts[3], '0.0.0.0 telemetry.microsoft.com')
+        [SelfTest]::Eq('other blocks are left alone', $hosts[5], '0.0.0.0 vortex.data.microsoft.com')
+        [SelfTest]::Eq('blank lines are kept', $hosts[4], '')
+
+        # disk events and memory
+        [SelfTest]::Eq('the disk named in the event data', [DiskEvents]::DiskOf([string[]]@('\Device\Harddisk1\DR5', '0x1a'), ''), 1)
+        [SelfTest]::Eq('the disk named in the English text', [DiskEvents]::DiskOf([string[]]@(), 'The IO operation at logical block address 0x2 for Disk 2 (PDO name: \Device\0000003c) was retried.'), 2)
+        [SelfTest]::Eq('no disk named', [DiskEvents]::DiskOf([string[]]@('x'), 'nothing here'), -1)
+        [SelfTest]::Check('an event about another disk does not count', (-not [DiskEvents]::Counts(1, 0)), '')
+        [SelfTest]::Check('an event about the Windows disk counts', [DiskEvents]::Counts(0, 0), '')
+        [SelfTest]::Check('when the disk is unknown it counts', [DiskEvents]::Counts(-1, 0), '')
+        $tally = [EventCheck]::TallyDisks([int[]]@(153, 153, 51, 7), [int[]]@(0, 0, 1, -1))
+        [SelfTest]::Eq('retries are counted per disk', $tally[0].Retries, 2)
+        [SelfTest]::Eq('errors are counted per disk', $tally[1].Errors, 1)
+        [SelfTest]::Eq('unknown disks are counted too', $tally[-1].Errors, 1)
+        [SelfTest]::Check('16 GB with 2.5 GB free is not short of memory, whatever the page faults', (-not [PerfCheck]::MemoryShort(1221, 2630, 16015, 60)), '')
+        [SelfTest]::Check('300 MB free while pages are read back is short', [PerfCheck]::MemoryShort(900, 300, 4096, 70), '')
+        [SelfTest]::Check('95% of the commit limit in use is short', [PerfCheck]::MemoryShort(0, 3000, 16000, 95), '')
+        $skew = [NetUtil]::SkewMinutes([datetime]::UtcNow.AddMinutes(-10).ToString('r', [System.Globalization.CultureInfo]::InvariantCulture))
+        [SelfTest]::Check('clock skew from an HTTP Date header', ($skew -gt 9 -and $skew -lt 11), ([string]$skew))
+        [SelfTest]::Check('an unreadable Date header is not a number', [double]::IsNaN([NetUtil]::SkewMinutes('soon')), '')
+
+        # the note a restart leaves behind
+        $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-note-' + [guid]::NewGuid().ToString('N'))
+        [void][System.IO.Directory]::CreateDirectory($tmp)
+        try {
+            [SelfTest]::Check('no note, nothing to show', ($null -eq [ResumeNote]::Read($tmp)), '')
+            [ResumeNote]::Write($tmp, 'Auto', 'repairs')
+            $note = [ResumeNote]::Read($tmp)
+            [SelfTest]::Check('a note is read back', ($null -ne $note -and $note.Action -eq 'Auto'), '')
+            [System.IO.File]::WriteAllText([ResumeNote]::Path($tmp), ([datetime]::UtcNow.AddDays(-5).ToString('o') + [Environment]::NewLine + 'Auto' + [Environment]::NewLine + 'x'))
+            [SelfTest]::Check('an old note is ignored', ($null -eq [ResumeNote]::Read($tmp)), '')
+            [ResumeNote]::Clear($tmp)
+            [SelfTest]::Check('a cleared note is gone', (-not [System.IO.File]::Exists([ResumeNote]::Path($tmp))), '')
+        }
+        finally { try { [System.IO.Directory]::Delete($tmp, $true) } catch { } }
+    }
+
+    # "Free up disk space": only old files, only inside the folder, never through a link
+    static [void] TestSweep() {
+        [Ui]::Step('Free up disk space: what is deleted and what is never touched')
+        $root = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-sweep-' + [guid]::NewGuid().ToString('N'))
+        $outside = $root + '-outside'
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($root, 'old', 'deeper'))
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($root, 'new'))
+        [void][System.IO.Directory]::CreateDirectory($outside)
+        try {
+            $old = [datetime]::UtcNow.AddDays(-10)
+            foreach ($rel in @(@('a.tmp'), @('old', 'b.log'), @('old', 'deeper', 'c.dat'))) {
+                $p = [System.IO.Path]::Combine([string[]](@($root) + $rel))
+                [System.IO.File]::WriteAllBytes($p, [byte[]]::new(1000))
+                [System.IO.File]::SetLastWriteTimeUtc($p, $old)
+            }
+            [System.IO.File]::WriteAllBytes([System.IO.Path]::Combine($root, 'new', 'fresh.tmp'), [byte[]]::new(500))
+            $keep = [System.IO.Path]::Combine($outside, 'precious.docx')
+            [System.IO.File]::WriteAllBytes($keep, [byte[]]::new(700))
+            [System.IO.File]::SetLastWriteTimeUtc($keep, $old)
+            foreach ($d in @([System.IO.Path]::Combine($root, 'old', 'deeper'), [System.IO.Path]::Combine($root, 'old'))) { [System.IO.Directory]::SetLastWriteTimeUtc($d, $old) }
+            $linked = $false
+            try {
+                [void](New-Item -ItemType SymbolicLink -Path ([System.IO.Path]::Combine($root, 'link')) -Target $outside -ErrorAction Stop)
+                $linked = $true
+            }
+            catch { [Ui]::Info('(symbolic links are not allowed here; the link part is skipped)') }
+
+            $m = [TempSweep]::Walk($root, 48, $false, 10000, 30)
+            [SelfTest]::Eq('measuring counts only the old files', $m.Files, 3)
+            [SelfTest]::Eq('...and their size', $m.Bytes, 3000)
+            [SelfTest]::Check('...and deletes nothing', [System.IO.File]::Exists([System.IO.Path]::Combine($root, 'a.tmp')), '')
+            $limit = [TempSweep]::Walk($root, 48, $false, 2, 30)
+            [SelfTest]::Check('the sweep stops at its limit and says so', ($limit.Partial -and $limit.Files -eq 2), ('files ' + [string]$limit.Files))
+            $d = [TempSweep]::Walk($root, 48, $true, 10000, 30)
+            [SelfTest]::Eq('the old files are deleted', $d.Files, 3)
+            [SelfTest]::Check('a new file stays', [System.IO.File]::Exists([System.IO.Path]::Combine($root, 'new', 'fresh.tmp')), '')
+            [SelfTest]::Check('an old folder emptied by the sweep goes too', (-not [System.IO.Directory]::Exists([System.IO.Path]::Combine($root, 'old'))), '')
+            [SelfTest]::Check('the folder itself stays', [System.IO.Directory]::Exists($root), '')
+            if ($linked) { [SelfTest]::Check('a file behind a link is never touched', [System.IO.File]::Exists($keep), '') }
+            [SelfTest]::Eq('a folder that does not exist frees nothing', ([TempSweep]::Walk([System.IO.Path]::Combine($root, 'nope'), 0, $true, 10, 5)).Bytes, 0)
+        }
+        finally {
+            try { $lnk = [System.IO.Path]::Combine($root, 'link'); if ([System.IO.Directory]::Exists($lnk)) { [System.IO.Directory]::Delete($lnk) } } catch { }
+            try { [System.IO.Directory]::Delete($root, $true) } catch { }
+            try { [System.IO.Directory]::Delete($outside, $true) } catch { }
+        }
+    }
+
+    # what the check says about Office, and the next step it recommends
+    static [void] TestAdvice() {
+        [Ui]::Step('Advice after a check: healthy, damaged or missing Office')
+        $c = [SelfTest]::NewCtx()
+        $s = [OfficeState]::new($c)
+        [SelfTest]::Eq('no trace of Office', [Diagnoser]::Health($s, $c.Report), 'none')
+        $s.C2RPresent = $true
+        $s.C2RProducts = [string[]]@('O365ProPlusRetail')
+        $s.Apps['WINWORD.EXE'] = @{ Version = '16.0' }
+        $s.ClientExeExists = $true
+        $s.SvcExists = $true
+        $s.SvcStart = 'Auto'
+        [SelfTest]::Eq('installed, with its tools and service', [Diagnoser]::Health($s, $c.Report), 'healthy')
+        [void]$c.Report.Add('OFFICE.C2R.SVC', 'Office', [Severity]::Fail, 'service disabled', '', '')
+        [SelfTest]::Eq('a switched-off service can be fixed: still not broken', [Diagnoser]::Health($s, $c.Report), 'healthy')
+        $s.ClientExeExists = $false
+        [SelfTest]::Eq('its repair tool missing: broken', [Diagnoser]::Health($s, $c.Report), 'broken')
+        $s.ClientExeExists = $true
+        $s.Apps.Clear()
+        [SelfTest]::Eq('registered but no app files: leftovers', [Diagnoser]::Health($s, $c.Report), 'broken')
+        $s.Apps['WINWORD.EXE'] = @{ Version = '16.0' }
+        [void]$c.Report.Add('OFFICE.MIXED', 'Office', [Severity]::Warn, 'mixed', '', '')
+        [SelfTest]::Eq('MSI and Click-to-Run mixed: broken', [Diagnoser]::Health($s, $c.Report), 'broken')
+
+        $c2 = [SelfTest]::NewCtx()
+        $s2 = [OfficeState]::new($c2)
+        $s2.C2RProducts = [string[]]@('O365ProPlusRetail')
+        $s2.Apps['WINWORD.EXE'] = @{ Version = '16.0' }
+        $s2.ClientExeExists = $true
+        $s2.SvcExists = $true
+        $d = [Diagnoser]::new($c2, $s2)
+        $healthy = $d.Recommend([object[]]@(), 0)
+        [SelfTest]::Has('a healthy Office is not reinstalled', $healthy, 'nothing to reinstall')
+        [SelfTest]::Lacks('...and nobody is sent to "Fix Office for me"', $healthy, 'Choose "Fix Office for me"')
+        [SelfTest]::Has('...crashing apps go to Office''s own repair', $healthy, 'Check and repair my Office')
+        [SelfTest]::Has('fixable problems are counted in the advice', $d.Recommend([object[]]@(), 2), 'OfficeRescue can fix 2 problem(s)')
+        [SelfTest]::Eq('headline: healthy and nothing to do', [App]::CheckHeadline($c2, 'healthy', 0), 'Office is installed and looks healthy. Nothing needs fixing.')
+        [SelfTest]::Has('headline: healthy, with fixes', [App]::CheckHeadline($c2, 'healthy', 1), 'can fix 1 problem')
+        [SelfTest]::Has('headline: damaged Office', [App]::CheckHeadline($c2, 'broken', 0), 'Next: Fix Office for me')
+        [void]$c2.Report.Add('PEND.REBOOT', 'Pending', [Severity]::Fail, 'restart pending', '', '', $true)
+        [SelfTest]::Has('headline: a blocker comes first', [App]::CheckHeadline($c2, 'healthy', 0), '1 problem(s) would stop an Office install')
+
+        $c2.Report.Offers = [RepairCatalog]::Offers([object[]]@([SelfTest]::Found('SVC.MSI.DISABLED', [Severity]::Critical)), '', 'Diagnose', $false, -1, -1)
+        $txt = $c2.Report.ToText(@(), '9.9.9', $null)
+        [SelfTest]::Has('the report lists what can be fixed', $txt, 'WHAT OFFICERESCUE CAN FIX')
+        [SelfTest]::Has('...with the command to do it', $txt, '-Mode Repair -Fix SERVICES')
+        [SelfTest]::Has('the machine-readable report lists the repairs too', $c2.Report.ToJson(@(), '9.9.9', $null), '"repairs"')
+    }
+
+    # the taskbar button: what a pinned OfficeRescue starts and shows
+    static [void] TestTaskbar() {
+        [Ui]::Step('Taskbar: OfficeRescue''s own button')
+        [SelfTest]::Check('the id follows Microsoft''s CompanyName.ProductName form', ([TaskbarIdentity]::Id() -match '^[A-Za-z0-9]+\.[A-Za-z0-9]+$'), [TaskbarIdentity]::Id())
+        $app = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'officerescue-pin-' + [guid]::NewGuid().ToString('N'))
+        [void][System.IO.Directory]::CreateDirectory($app)
+        try {
+            $script = [System.IO.Path]::Combine($app, 'OfficeRescue.ps1')
+            $cmd = [TaskbarIdentity]::RelaunchCommand($script)
+            [SelfTest]::Has('without the launcher, a pin starts the script in a window', $cmd, '-Mode Gui -HideConsole')
+            [SelfTest]::Has('...with its path quoted', $cmd, ('"' + $script + '"'))
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($app, 'OfficeRescue.exe'), 'x')
+            $exe = [System.IO.Path]::Combine($app, 'OfficeRescue.exe')
+            [SelfTest]::Eq('installed, a pin starts the launcher', [TaskbarIdentity]::RelaunchCommand($script), ('"' + $exe + '"'))
+            [SelfTest]::Eq('...and shows its icon', [TaskbarIdentity]::RelaunchIcon($script), ($exe + ',0'))
+            [SelfTest]::Eq('no script, no command', [TaskbarIdentity]::RelaunchCommand(''), '')
+        }
+        finally { try { [System.IO.Directory]::Delete($app, $true) } catch { } }
+        [SelfTest]::Check('the window code that sets it is plain C# 5', ([TaskbarIdentity]::Source() -match 'SetCurrentProcessExplicitAppUserModelID' -and [TaskbarIdentity]::Source() -notmatch '\$"'), '')
+    }
+
     # run everything
     static [void] Group([string]$name) {
         try {
@@ -626,6 +891,11 @@ class SelfTest {
                 'Installed' { [SelfTest]::TestInstalledLayout() }
                 'WorkFolder' { [SelfTest]::TestWorkFolder() }
                 'Choices' { [SelfTest]::TestChoices() }
+                'Repairs' { [SelfTest]::TestRepairs() }
+                'Sweep' { [SelfTest]::TestSweep() }
+                'Advice' { [SelfTest]::TestAdvice() }
+                'Taskbar' { [SelfTest]::TestTaskbar() }
+                'Fixes' { [GuiSelfTest]::TestFixes() }
                 'Args' { [GuiSelfTest]::TestArgs() }
                 'EventLines' { [GuiSelfTest]::TestEventLines() }
                 'Model' { [GuiSelfTest]::TestModel() }
@@ -645,7 +915,7 @@ class SelfTest {
         [SelfTest]::Passed = 0
         [SelfTest]::Failed = 0
         [Ui]::Head('Self-test: logic only, nothing on this PC is changed')
-        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'WorkFolder', 'Choices', 'Args', 'EventLines', 'Model', 'Options', 'Drawing', 'Pipeline', 'TemplateRun')) {
+        foreach ($g in @('Redactor', 'Formatting', 'Quoting', 'Codes', 'Catalog', 'Plan', 'TemplateLogic', 'TemplateFile', 'Report', 'Diagnoser', 'Safety', 'Installed', 'WorkFolder', 'Choices', 'Repairs', 'Sweep', 'Advice', 'Taskbar', 'Args', 'EventLines', 'Model', 'Options', 'Fixes', 'Drawing', 'Pipeline', 'TemplateRun')) {
             [SelfTest]::Group($g)
         }
         [Ui]::Line('', '')

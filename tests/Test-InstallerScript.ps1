@@ -178,6 +178,19 @@ foreach ($e in @(Get-Entries 'Icons')) {
     Check 'the desktop icon belongs to a task the person can untick' (-not [string]::IsNullOrEmpty($task)) 'the desktop icon has no Tasks: parameter'
 }
 Check 'the script makes a desktop icon' ($iconCount -gt 0) 'no desktop icon entry in [Icons]'
+# the window gives itself a taskbar id; a shortcut with the same id is what Windows pins and groups it under
+$windowId = ''
+$kitFile = Join-Path $srcDir '83-gui-kit.ps1'
+if (Test-Path -LiteralPath $kitFile) {
+    $m = [regex]::Match((Get-Content -Raw -LiteralPath $kitFile), "static \[string\] Id\(\) \{ return '([^']+)' \}")
+    if ($m.Success) { $windowId = $m.Groups[1].Value }
+}
+Check 'the program names its taskbar id' ($windowId.Length -gt 0) 'TaskbarIdentity.Id() was not found in src\83-gui-kit.ps1'
+foreach ($e in @(Get-Entries 'Icons')) {
+    $name = Expand-Macros (Get-Param $e 'Name')
+    $aumid = Get-Param $e 'AppUserModelID'
+    Check ('the shortcut ' + $name + ' carries the taskbar id of the window') ($aumid -ceq $windowId) ('Its AppUserModelID is "' + $aumid + '" but the window uses "' + $windowId + '", so the taskbar would show PowerShell''s icon and pin the wrong thing.')
+}
 
 Write-Host ''
 Write-Host '== "OfficeRescue is open": the names Setup waits for' -ForegroundColor Cyan

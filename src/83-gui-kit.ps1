@@ -213,3 +213,174 @@ class ShortcutMaker {
         return ''   # not reached; keeps every code path returning
     }
 }
+
+# Gives OfficeRescue's window a taskbar button of its own. Without this the window belongs to Windows
+# PowerShell: the taskbar shows PowerShell's icon, and "Pin to taskbar" pins PowerShell. The installer puts
+# the same id on its shortcuts, so the running window also joins a pinned OfficeRescue button.
+class TaskbarIdentity {
+    static [string] $LastError = ''
+    static [bool] $Ready = $false
+
+    static [string] Id() { return 'pyzain.OfficeRescue' }
+
+    static [string] Source() {
+        return @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace OfficeRescueShell
+{
+    public static class AppId
+    {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+        [DllImport("shell32.dll")]
+        private static extern int SHGetPropertyStoreForWindow(IntPtr window, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PropVariant value);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PropertyKey
+        {
+            public Guid Format;
+            public uint Id;
+
+            public PropertyKey(Guid format, uint id)
+            {
+                Format = format;
+                Id = id;
+            }
+        }
+
+        // PROPVARIANT: 16 bytes on 32-bit Windows, 24 on 64-bit; only the type and a string pointer are used.
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PropVariant
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr Pointer;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PropertyKey key);
+            [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+            [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+            [PreserveSig] int Commit();
+        }
+
+        private const ushort StringType = 31;
+        private const uint RelaunchCommand = 2;
+        private const uint RelaunchIcon = 3;
+        private const uint RelaunchName = 4;
+        private const uint AppUserModelId = 5;
+        private static readonly Guid AppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+
+        public static int ForProcess(string id)
+        {
+            return SetCurrentProcessExplicitAppUserModelID(id);
+        }
+
+        // The id of one window, and what "Pin to taskbar" should start and show for it. The relaunch details
+        // are set before the id, because the taskbar reads them when the id changes.
+        public static int ForWindow(IntPtr window, string id, string command, string name, string icon)
+        {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore store;
+            int hr = SHGetPropertyStoreForWindow(window, ref iid, out store);
+            if (hr != 0) return hr;
+            try
+            {
+                if (!string.IsNullOrEmpty(command))
+                {
+                    hr = Set(store, RelaunchCommand, command);
+                    if (hr == 0) hr = Set(store, RelaunchName, name);
+                    if (hr == 0 && !string.IsNullOrEmpty(icon)) hr = Set(store, RelaunchIcon, icon);
+                    if (hr != 0) return hr;
+                }
+                hr = Set(store, AppUserModelId, id);
+                if (hr == 0) hr = store.Commit();
+                return hr;
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(store);
+            }
+        }
+
+        private static int Set(IPropertyStore store, uint pid, string text)
+        {
+            PropertyKey key = new PropertyKey(AppUserModel, pid);
+            PropVariant value = new PropVariant();
+            value.Type = StringType;
+            value.Pointer = Marshal.StringToCoTaskMemUni(text);
+            try
+            {
+                return store.SetValue(ref key, ref value);
+            }
+            finally
+            {
+                PropVariantClear(ref value);
+            }
+        }
+    }
+}
+'@
+    }
+
+    static [bool] Load() {
+        if ([TaskbarIdentity]::Ready) { return $true }
+        try {
+            if (-not ('OfficeRescueShell.AppId' -as [type])) { Add-Type -TypeDefinition ([TaskbarIdentity]::Source()) -Language CSharp -ErrorAction Stop }
+            [TaskbarIdentity]::Ready = $true
+        }
+        catch { [TaskbarIdentity]::LastError = $_.Exception.Message }
+        return [TaskbarIdentity]::Ready
+    }
+
+    # What a pinned OfficeRescue button starts: the launcher when OfficeRescue is installed, else the script.
+    static [string] RelaunchCommand([string]$scriptPath) {
+        $exe = [ShortcutMaker]::LauncherExe($scriptPath)
+        if ($exe.Length -gt 0) { return ('"' + $exe + '"') }
+        if ([string]::IsNullOrEmpty($scriptPath)) { return '' }
+        return ('"' + [ShortcutMaker]::PowerShellExe() + '" ' + [ShortcutMaker]::Arguments($scriptPath))
+    }
+
+    static [string] RelaunchIcon([string]$scriptPath) {
+        $exe = [ShortcutMaker]::LauncherExe($scriptPath)
+        if ($exe.Length -gt 0) { return ($exe + ',0') }
+        $ico = [ShortcutMaker]::EnsureIcon()
+        if ($ico.Length -gt 0) { return ($ico + ',0') }
+        return ''
+    }
+
+    # Must run before the first window of the process exists.
+    static [bool] ForProcess() {
+        if (-not [TaskbarIdentity]::Load()) { return $false }
+        try {
+            $t = 'OfficeRescueShell.AppId' -as [type]
+            $hr = [int]$t::ForProcess([TaskbarIdentity]::Id())
+            if ($hr -eq 0) { return $true }
+            [TaskbarIdentity]::LastError = 'HRESULT 0x' + ('{0:X8}' -f $hr)
+        }
+        catch { [TaskbarIdentity]::LastError = $_.Exception.Message }
+        return $false
+    }
+
+    static [bool] ForWindow([object]$window, [string]$scriptPath) {
+        if (-not [TaskbarIdentity]::Load()) { return $false }
+        try {
+            $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
+            $hwnd = $helper.EnsureHandle()
+            $t = 'OfficeRescueShell.AppId' -as [type]
+            $hr = [int]$t::ForWindow($hwnd, [TaskbarIdentity]::Id(), [TaskbarIdentity]::RelaunchCommand($scriptPath), 'OfficeRescue', [TaskbarIdentity]::RelaunchIcon($scriptPath))
+            if ($hr -eq 0) { return $true }
+            [TaskbarIdentity]::LastError = 'HRESULT 0x' + ('{0:X8}' -f $hr)
+        }
+        catch { [TaskbarIdentity]::LastError = $_.Exception.Message }
+        return $false
+    }
+}

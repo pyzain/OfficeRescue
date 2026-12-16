@@ -152,6 +152,87 @@ class EventCheck : DiagCheck {
         return ([string]$events.Count + ' (latest ' + $this.Latest($events) + ')')
     }
 
+    # Disk events split by disk: @{ <disk number> = @{ Errors; Retries } }. Event 153 is a read or write that
+    # Windows had to retry (and that then worked); 7, 11, 15 and 51 are real errors. -1 collects the unknown.
+    static [hashtable] TallyDisks([int[]]$ids, [int[]]$disks) {
+        $t = @{}
+        for ($i = 0; $i -lt $ids.Length; $i++) {
+            $d = -1
+            if ($i -lt $disks.Length) { $d = [int]$disks[$i] }
+            if (-not $t.ContainsKey($d)) { $t[$d] = @{ Errors = 0; Retries = 0 } }
+            if ([int]$ids[$i] -eq 153) { $t[$d].Retries = [int]$t[$d].Retries + 1 }
+            else { $t[$d].Errors = [int]$t[$d].Errors + 1 }
+        }
+        return $t
+    }
+
+    # "Disk 1 (USB, SanDisk Ultra)" from the physical disks Windows lists now.
+    hidden [hashtable] DiskLabels() {
+        $labels = @{}
+        foreach ($d in [CimUtil]::Query('MSFT_PhysicalDisk', 'root\Microsoft\Windows\Storage')) {
+            $bus = ''
+            switch ([int]$d.BusType) {
+                7 { $bus = 'USB' }
+                12 { $bus = 'SD card' }
+                13 { $bus = 'memory card' }
+                17 { $bus = 'NVMe' }
+                11 { $bus = 'SATA' }
+            }
+            $name = ([string]$d.FriendlyName).Trim()
+            if ($bus.Length -gt 0) { $name = $bus + ', ' + $name }
+            $labels[[int]$d.DeviceId] = $name
+        }
+        return $labels
+    }
+
+    hidden [void] DiskFindings([object[]]$disk) {
+        $ids = [System.Collections.Generic.List[int]]::new()
+        $nums = [System.Collections.Generic.List[int]]::new()
+        foreach ($e in $disk) {
+            $ids.Add([int]$e.Id)
+            $nums.Add([DiskEvents]::DiskOf([DiskEvents]::DataOf($e), [string]$e.Message))
+        }
+        $tally = [EventCheck]::TallyDisks($ids.ToArray(), $nums.ToArray())
+        $sys = [DiskEvents]::SystemDisk()
+        $labels = $this.DiskLabels()
+        $sysErrors = 0
+        $sysRetries = 0
+        $otherCount = 0
+        $other = [System.Collections.Generic.List[string]]::new()
+        $parts = [System.Collections.Generic.List[string]]::new()
+        foreach ($k in @($tally.Keys | Sort-Object)) {
+            $n = [int]$k
+            $label = 'unknown disk'
+            if ($n -ge 0) {
+                $label = 'Disk ' + [string]$n
+                if ($labels.ContainsKey($n)) { $label = $label + ' (' + [string]$labels[$n] + ')' } else { $label = $label + ' (not connected now)' }
+                if ($n -eq $sys) { $label = $label + ' [Windows]' }
+            }
+            $parts.Add($label + ': ' + [string]$tally[$k].Errors + ' error(s), ' + [string]$tally[$k].Retries + ' retry(ies)')
+            if ([DiskEvents]::Counts($n, $sys)) {
+                $sysErrors += [int]$tally[$k].Errors
+                $sysRetries += [int]$tally[$k].Retries
+            }
+            else {
+                $otherCount += ([int]$tally[$k].Errors + [int]$tally[$k].Retries)
+                $other.Add($label)
+            }
+        }
+        if ($parts.Count -gt 0) { $this.Text('disk events by disk', $parts.ToArray()) }
+        if ($sysErrors -gt 0) {
+            $this.Note('EVT.DISKIO', [Severity]::Fail, ([string]$sysErrors + ' disk error event(s) on the drive Windows is on'), 'Windows had trouble reading or writing that drive (bad blocks, controller timeouts, paging errors). Freezes and installers that hang near the start are typical.', 'Back up your important files, then let OfficeRescue check the drive for errors. If errors keep coming, the drive (or its cable) needs replacing.')
+        }
+        elseif ($sysRetries -ge 10) {
+            $this.Note('EVT.DISKRETRY', [Severity]::Warn, ('Windows had to retry ' + [string]$sysRetries + ' reads or writes on the drive Windows is on'), 'Each retry worked, so nothing was lost. Many retries come from a drive or cable that is starting to fail, or from power saving on some fast (NVMe) drives. Look at the drive health in the facts below: "Healthy" makes a failing drive less likely.', 'Back up your important files. If the number keeps growing from one report to the next, check the drive for errors and with its maker''s tool.')
+        }
+        elseif ($sysRetries -gt 0) {
+            $this.Note('EVT.DISKRETRY', [Severity]::Info, ('Windows retried ' + [string]$sysRetries + ' read(s) or write(s) on the drive Windows is on'), 'A few retries that then worked are normal now and then.', '')
+        }
+        if ($otherCount -gt 0) {
+            $this.Note('EVT.DISKIO.OTHER', [Severity]::Info, ([string]$otherCount + ' disk event(s) on another drive: ' + ($other.ToArray() -join ', ')), 'They are about a USB stick, a memory card or a second drive, not the drive Windows and Office are on, so they do not affect Office. A stick pulled out without "Eject" causes these.', '')
+        }
+    }
+
     [void] Run() {
         $days = 30
         if ($this.Ctx.Deep) { $days = 90 }
@@ -223,7 +304,7 @@ class EventCheck : DiagCheck {
         }
         if ($disk.Count -gt 0) {
             $bad++
-            $this.Note('EVT.DISKIO', [Severity]::Fail, ([string]$disk.Count + ' disk I/O error or retry event(s)'), 'Windows had trouble reading or writing the drive (bad blocks, controller timeouts, paging errors). Freezes and installers that hang near the start are typical.', 'Back up the data, check the drive (SMART / manufacturer tool), consider replacing it.')
+            $this.DiskFindings($disk)
         }
         if ($ntfs.Count -gt 0) {
             $bad++

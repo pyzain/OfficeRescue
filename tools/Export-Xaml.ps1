@@ -16,8 +16,9 @@ try {
     $o = [ordered]@{}
     $o['window'] = [GuiXaml]::Window()
     foreach ($s in 'pending', 'start', 'ok', 'warn', 'fail', 'skip') { $o['step-' + $s] = [GuiXaml]::StepRow($s) }
-    foreach ($t in 'info', 'warn', 'bad') { $o['finding-' + $t] = [GuiXaml]::FindingCard($t) }
+    foreach ($t in 'info', 'warn', 'bad', 'good') { $o['finding-' + $t] = [GuiXaml]::FindingCard($t) }
     $o['cause'] = [GuiXaml]::CauseCard()
+    $o['fix'] = [GuiXaml]::FixRow()
     $o['names'] = [string[]][GuiXaml]::Names()
     [System.IO.File]::WriteAllText($Out, ($o | ConvertTo-Json -Depth 4))
 }

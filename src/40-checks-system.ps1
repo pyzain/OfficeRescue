@@ -299,28 +299,49 @@ class PerfCheck : DiagCheck {
     PerfCheck([Ctx]$ctx) {
         $this.Ctx = $ctx; $this.Name = 'perf'; $this.Title = 'Live load: CPU, disk, memory (6 s sample)'; $this.Category = 'Performance'
     }
+    # Real memory pressure: almost all of the commit limit in use, or little memory left while Windows keeps
+    # reading pages back from disk. Hard faults alone prove nothing: every program file read counts as one.
+    static [bool] MemoryShort([double]$hardPerSec, [double]$availMb, [double]$totalMb, [double]$commitPct) {
+        if ($commitPct -ge 90) { return $true }
+        $floor = [Math]::Max(500.0, $totalMb * 0.08)
+        return ($availMb -gt 0 -and $availMb -lt $floor -and $hardPerSec -gt 300)
+    }
+
     [void] Run() {
         $cpu = [System.Collections.Generic.List[double]]::new()
         $disk = [System.Collections.Generic.List[double]]::new()
         $queue = [System.Collections.Generic.List[double]]::new()
         $hard = [System.Collections.Generic.List[double]]::new()
+        $avail = [System.Collections.Generic.List[double]]::new()
+        $commit = [System.Collections.Generic.List[double]]::new()
         for ($i = 0; $i -lt 6; $i++) {
             $p = [CimUtil]::First('Win32_PerfFormattedData_PerfOS_Processor', '', "Name='_Total'")
             if ($null -ne $p) { $cpu.Add([double]$p.PercentProcessorTime) }
             $d = [CimUtil]::First('Win32_PerfFormattedData_PerfDisk_PhysicalDisk', '', "Name='_Total'")
             if ($null -ne $d) { $disk.Add([double]$d.PercentDiskTime); $queue.Add([double]$d.CurrentDiskQueueLength) }
             $m = [CimUtil]::First('Win32_PerfFormattedData_PerfOS_Memory')
-            if ($null -ne $m) { $hard.Add([double]$m.PagesInputPersec) }
+            if ($null -ne $m) {
+                $hard.Add([double]$m.PagesInputPersec)
+                $avail.Add([double]$m.AvailableMBytes)
+                $commit.Add([double]$m.PercentCommittedBytesInUse)
+            }
             Start-Sleep -Milliseconds 900
         }
         $avgCpu = $this.Avg($cpu)
         $avgDisk = $this.Avg($disk)
         $avgQueue = $this.Avg($queue)
         $avgHard = $this.Avg($hard)
+        $avgAvail = $this.Avg($avail)
+        $avgCommit = $this.Avg($commit)
+        $totalMb = 0.0
+        $os = [CimUtil]::First('Win32_OperatingSystem')
+        if ($null -ne $os) { $totalMb = ([double]$os.TotalVisibleMemorySize) / 1024.0 }
         $this.Fact('CPU busy avg/max (%)', ([string][Math]::Round($avgCpu, 0) + ' / ' + [string]$this.Max($cpu)))
         $this.Fact('Disk busy avg/max (%)', ([string][Math]::Round($avgDisk, 0) + ' / ' + [string]$this.Max($disk)))
         $this.Fact('Disk queue length avg', [Math]::Round($avgQueue, 1))
         $this.Fact('Hard page faults avg (pages/s)', [Math]::Round($avgHard, 0))
+        $this.Fact('Available memory avg (MB)', [Math]::Round($avgAvail, 0))
+        $this.Fact('Committed memory in use avg (%)', [Math]::Round($avgCommit, 0))
 
         $top = [System.Collections.Generic.List[string]]::new()
         $procs = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 8)
@@ -333,10 +354,16 @@ class PerfCheck : DiagCheck {
         if ($avgDisk -gt 90 -and $avgQueue -gt 2) {
             $this.Note('PERF.DISK', [Severity]::Warn, ('Disk is saturated (' + [Math]::Round($avgDisk, 0) + '% busy, queue ' + [Math]::Round($avgQueue, 1) + ')'), 'A 100% busy disk is the classic cause of a "frozen" PC and of installers that seem stuck.', 'Let background work finish; check the disk health findings.')
         }
-        if ($avgHard -gt 300) {
-            $this.Note('PERF.MEM', [Severity]::Warn, ('Heavy paging (' + [Math]::Round($avgHard, 0) + ' hard faults/s)'), 'The PC is short of RAM and is reading memory back from disk constantly.', 'Close programs; more RAM is the real fix.')
+        $short = [PerfCheck]::MemoryShort($avgHard, $avgAvail, $totalMb, $avgCommit)
+        $memWhy = 'Windows is short of memory right now, so it keeps moving data between memory and the disk. Installs become very slow.'
+        $memFix = 'Close programs you do not need (a browser with many tabs uses the most), then try again. More memory (RAM) is the lasting fix.'
+        if ($short -and $avgCommit -ge 90) {
+            $this.Note('PERF.MEM', [Severity]::Warn, ('Memory is almost used up (' + [string][Math]::Round($avgCommit, 0) + '% of the limit in use)'), $memWhy, $memFix)
         }
-        if ($avgCpu -le 80 -and $avgDisk -le 90 -and $avgHard -le 300) { $this.Pass('PERF.OK', 'No sustained CPU, disk or paging saturation during the sample') }
+        elseif ($short) {
+            $this.Note('PERF.MEM', [Severity]::Warn, ('Memory is nearly full (' + [string][Math]::Round($avgAvail, 0) + ' MB free, ' + [string][Math]::Round($avgHard, 0) + ' pages read back from disk per second)'), $memWhy, $memFix)
+        }
+        if ($avgCpu -le 80 -and $avgDisk -le 90 -and (-not $short)) { $this.Pass('PERF.OK', 'No sustained CPU, disk or memory pressure during the sample') }
     }
 
     hidden [double] Avg([object]$list) {
@@ -476,7 +503,7 @@ class ServicesCheck : DiagCheck {
         }
         $wmi = $map['winmgmt']
         if ($null -ne $wmi -and [string]$wmi.StartMode -eq 'Disabled') {
-            $this.Note('SVC.WMI', [Severity]::Warn, 'WMI service is disabled', 'Many diagnostics (including this one) depend on it.', 'Set Windows Management Instrumentation to Automatic.')
+            $this.Note('SVC.WMI.DISABLED', [Severity]::Warn, 'WMI service is disabled', 'Many diagnostics (including this one) depend on it.', 'Set Windows Management Instrumentation to Automatic.')
         }
         $sched = $map['schedule']
         if ($null -ne $sched -and [string]$sched.StartMode -eq 'Disabled') {

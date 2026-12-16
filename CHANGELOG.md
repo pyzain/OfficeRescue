@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.0
+
+Added
+- **OfficeRescue fixes what it finds.** After a check, a "can fix" list shows the problems OfficeRescue can repair, each with what it does, how long it takes and whether a restart or the internet is needed. Tick them and press **Fix the ticked problems**; nothing changes before that. The repairs use Windows' own tools only: turn switched-off services back on (Windows Installer, Cryptographic Services, Task Scheduler, WMI, Office Click-to-Run), recreate a missing TEMP folder, set the clock from the internet, clear the DNS cache, remove a system proxy that does not answer, unblock the servers Office needs in the hosts file (other blocks stay), turn TLS 1.2 back on, remove the policy that blocks Windows Installer, point Office updates back to Microsoft, let Windows manage the page file again, free disk space (temporary files, Windows Update downloads, the update-sharing cache; the Recycle Bin only when ticked separately), rebuild the WMI database, check the drive with chkdsk and book a repair for the next start when needed, repair Windows system files with DISM and sfc, and Office's own Quick Repair and Online Repair. A copy is kept of every setting a repair changes, and work or school PCs are never given proxy, TLS or policy changes. From PowerShell: `-Mode Repair -Fix SPACE,WINHEALTH`. [docs/WHAT-IT-CHECKS.md](docs/WHAT-IT-CHECKS.md) lists which finding offers which repair.
+- **Check and repair my Office** (was "Check my Office") checks the apps and offers Microsoft's Quick Repair and Online Repair, for an Office that is installed but crashes or will not open.
+- **Fix Office for me** fixes small, harmless problems on its way (a switched-off service, the clock, the DNS cache, a dead proxy, a missing TEMP folder, a stale update source) and checks the PC again before it removes anything. Slow repairs and repairs that need a restart are offered instead.
+- After a run the window shows the next step as a button: **Next: Fix Office for me** after a check or repairs on a PC whose Office is missing or damaged, **Next: Install Office** after a removal. When a restart was needed, the window says so again the next time it opens ("Welcome back...").
+- A scripted repair run in the Demo menu.
+
+Changed
+- The start page leads with **Step 1: Check and fix this PC** (selected), then **Step 2: Fix Office for me**.
+- OfficeRescue's window has its own taskbar button with its icon, instead of Windows PowerShell's, and **Pin to taskbar** pins OfficeRescue. If you pinned an earlier version, unpin it and pin it again once.
+- A check of a PC whose Office works no longer tells you to run **Fix Office for me** (which reinstalls it). It says Office looks healthy, and points to **Check and repair my Office** for apps that crash.
+- Disk events are counted per drive. Events from a USB stick or memory card no longer count against the drive Windows is on, and reads or writes that Windows retried successfully (event 153) are a warning, not a failure.
+- "Heavy paging" was reported whenever Windows read many pages from disk, which it also does when it simply loads programs. Memory is now reported as short only when little memory is free while pages are read back, or when almost all of the commit limit is in use.
+- Hosts-file lines that block Microsoft telemetry are reported as information. Only lines that block servers Office needs (download, sign-in, Windows Update) count as a problem.
+
 ## 2.0.2
 
 Security

@@ -117,7 +117,15 @@ class FailureAnalyzer {
             if ($i.Code -match '0x80070020|\(32\)') { $sharing = $true }
         }
 
-        $disk = @($ev.Events | Where-Object { $_.Kind -eq 'Disk' -or $_.Kind -eq 'FileSystem' })
+        $sysDisk = [DiskEvents]::SystemDisk()
+        $workDisk = -1
+        if ($this.WorkDir.Length -ge 2 -and $this.WorkDir[1] -eq [char]':') { $workDisk = [DiskEvents]::DiskOfDrive($this.WorkDir.Substring(0, 1)) }
+        $disk = [System.Collections.Generic.List[WatchEvent]]::new()
+        foreach ($w in $ev.Events) {
+            if ($w.Kind -eq 'FileSystem') { $disk.Add($w); continue }
+            if ($w.Kind -ne 'Disk') { continue }
+            if ([DiskEvents]::Counts($w.Disk, $sysDisk) -or ($workDisk -ge 0 -and $w.Disk -eq $workDisk)) { $disk.Add($w) }
+        }
         if ($disk.Count -gt 0) {
             $first = $disk[0].Line()
             $c = [Cause]::new('DISK.ERRORS', 3, 'Windows logged disk errors while this was running', ([string]$disk.Count + ' disk or file-system error event(s) appeared since the run started, for example: ' + $first + '. This points at the drive, its cable or its controller, not at the network or at Office.'), 'Back up your important files now. Run "chkdsk C: /scan" and check the drive health in the report (SMART). If the system drive is the faulty one, replace it; if only the work folder drive is faulty, choose another drive for the work folder.')

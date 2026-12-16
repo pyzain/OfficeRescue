@@ -247,6 +247,8 @@ class Report {
     [object] $Findings
     [object] $Facts
     [object] $Excerpts
+    # the repairs OfficeRescue can make for these findings (RepairInfo)
+    [object] $Offers
     [datetime] $Started
     hidden [Redactor] $Red
 
@@ -255,6 +257,7 @@ class Report {
         $this.Findings = [System.Collections.Generic.List[object]]::new()
         $this.Facts = [ordered]@{}
         $this.Excerpts = [ordered]@{}
+        $this.Offers = @()
         $this.Started = [datetime]::Now
     }
 
@@ -375,6 +378,22 @@ class Report {
                 $rank++
             }
         }
+        if (@($this.Offers).Count -gt 0) {
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('WHAT OFFICERESCUE CAN FIX')
+            [void]$sb.AppendLine('------------------------------------------------------------------------')
+            $ids = [System.Collections.Generic.List[string]]::new()
+            foreach ($o in $this.Offers) {
+                $mark = '[ ]'
+                if ($o.Ticked) { $mark = '[x]'; $ids.Add($o.Id) }
+                [void]$sb.AppendLine($mark + ' ' + $o.Id + '  ' + $o.Title + '  (' + $o.Time + ')')
+                if ($o.Reason) { [void]$sb.AppendLine('       for: ' + $this.Red.RedactText($o.Reason)) }
+                [void]$sb.AppendLine('       what: ' + $o.What)
+            }
+            [void]$sb.AppendLine('In the window: tick them and press "Fix the ticked problems". From PowerShell, as administrator:')
+            if ($ids.Count -eq 0) { foreach ($o in $this.Offers) { $ids.Add($o.Id) } }
+            [void]$sb.AppendLine('  .\OfficeRescue.ps1 -Mode Repair -Fix ' + ($ids.ToArray() -join ','))
+        }
         [void]$sb.AppendLine('')
         [void]$sb.AppendLine('FACTS')
         [void]$sb.AppendLine('------------------------------------------------------------------------')
@@ -404,6 +423,8 @@ class Report {
         if ($null -ne $hypotheses) {
             foreach ($x in $hypotheses) { $h.Add([ordered]@{ id = $x.Id; title = $x.Title; strength = $x.Strength(); score = $x.Score; evidence = @($x.Evidence); plan = $x.Plan }) }
         }
+        $fx = [System.Collections.Generic.List[object]]::new()
+        foreach ($o in $this.Offers) { $fx.Add([ordered]@{ id = $o.Id; title = $o.Title; ticked = [bool]$o.Ticked; time = $o.Time; restart = [bool]$o.Restart; reason = $this.Red.RedactText([string]$o.Reason) }) }
         $doc = [ordered]@{
             tool       = 'OfficeRescue'
             version    = $toolVersion
@@ -411,6 +432,7 @@ class Report {
             meta       = $meta
             findings   = $f.ToArray()
             hypotheses = $h.ToArray()
+            repairs    = $fx.ToArray()
             facts      = $this.Facts
             excerpts   = $this.Excerpts
         }
@@ -451,6 +473,11 @@ class Ctx {
     [string] $Language = 'MatchOS'
     [string] $Apps = 'Word,Excel,PowerPoint'
     [string] $TemplatePath = ''
+    # -Mode Repair: the repair ids to run
+    [string] $Fix = ''
+    # measured by the check: what "Free up disk space" and "Empty the Recycle Bin" would free (-1 = not measured)
+    [long] $Freeable = -1
+    [long] $Recycle = -1
     [int] $StallMinutes = 12
     [int] $MaxAttempts = 2
     [bool] $EventStream = $false

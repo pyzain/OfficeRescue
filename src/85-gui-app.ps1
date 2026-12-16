@@ -57,6 +57,8 @@ class GuiApp {
             throw 'OfficeRescue must be started from its .ps1 file: the window runs a second copy of the file as its engine.'
         }
         if (-not [WpfKit]::Load()) { throw ('The window toolkit (WPF) could not be loaded: ' + [WpfKit]::LoadError) }
+        # before any window exists, so every window of this process gets OfficeRescue's own taskbar button
+        if (-not [TaskbarIdentity]::ForProcess()) { $this.Ctx.Log.Warn('taskbar identity (process): ' + [TaskbarIdentity]::LastError) }
         $this.Lock = $this.TakeWindowLock()
         if ($null -eq $this.Lock) {
             $mb = [WpfKit]::TypeOf('System.Windows.MessageBox')
@@ -66,6 +68,7 @@ class GuiApp {
         try {
             $win = [WpfView]::new($this.Ctx)
             $win.Build()
+            if (-not [TaskbarIdentity]::ForWindow($win.Win, $script)) { $this.Ctx.Log.Warn('taskbar identity (window): ' + [TaskbarIdentity]::LastError) }
             $ctl = [GuiController]::new($this.Ctx, $win, $script)
             $win.Attach($ctl)
             $this.View = $win
@@ -152,6 +155,7 @@ class GuiCheck {
     hidden [bool] Play([CheckView]$view, [GuiController]$ctl, [string]$scenario, [bool]$fast, [int]$seconds) {
         $o = [LaunchOptions]::new()
         $o.Action = 'Auto'
+        if ($scenario -eq 'Fixes') { $o.Action = 'Repair' }
         $o.Demo = $scenario
         $o.DemoFast = $fast
         $started = $ctl.Launch($o, [datetime]::Now)
@@ -195,6 +199,16 @@ class GuiCheck {
                 $this.Expect($m.Outcome -eq 'failed', 'outcome is "failed"', ('outcome was ' + $m.Outcome))
                 $this.Expect($m.HasBlockingFinding(), 'a blocking finding arrived', 'none')
                 $this.Expect($view.N['ForceBtn'].Visibility -eq 'Visible', 'the "Try anyway" button is shown', 'not visible')
+                $this.Expect($view.N['FixCard'].Visibility -eq 'Visible', 'the "can fix" list is shown', 'not visible')
+                $this.Expect($view.N['FixList'].Children.Count -eq $m.Offers.Count, 'one tick box per repair offered', ([string]$view.N['FixList'].Children.Count + ' boxes for ' + [string]$m.Offers.Count + ' offers'))
+                $this.Expect($view.N['FixBtn'].IsEnabled, 'the fix button can be pressed', 'it is disabled')
+            }
+            'Fixes' {
+                $this.Expect($m.Outcome -eq 'restart', 'outcome is "restart"', ('outcome was ' + $m.Outcome))
+                $this.Expect($m.Fixes.Count -eq 3, 'one result per repair', ([string]$m.Fixes.Count + ' results'))
+                $this.Expect($view.N['FindingsPanel'].Children.Count -eq ($m.Fixes.Count + 1), 'the results are drawn', ([string]$view.N['FindingsPanel'].Children.Count + ' items'))
+                $this.Expect($view.N['RestartBtn'].Visibility -ne 'Visible', 'a demo never offers to restart Windows', 'the restart button is visible')
+                $this.Expect($view.N['FixCard'].Visibility -ne 'Visible', 'no "can fix" list after the repairs', 'it is visible')
             }
         }
         $this.Picture($view, ('run-' + $scenario.ToLower()))
@@ -219,7 +233,9 @@ class GuiCheck {
             try { [void][WpfKit]::Parse([GuiXaml]::StepRow($st)); $this.Expect($true, $what, '') }
             catch { $this.Expect($false, $what, $_.Exception.Message) }
         }
-        foreach ($tone in @('info', 'warn', 'bad')) {
+        try { [void][WpfKit]::Parse([GuiXaml]::FixRow()); $this.Expect($true, 'the "can fix" row parses', '') }
+        catch { $this.Expect($false, 'the "can fix" row parses', $_.Exception.Message) }
+        foreach ($tone in @('info', 'warn', 'bad', 'good')) {
             $what = 'finding card "' + $tone + '" parses'
             try { [void][WpfKit]::Parse([GuiXaml]::FindingCard($tone)); $this.Expect($true, $what, '') }
             catch { $this.Expect($false, $what, $_.Exception.Message) }
@@ -247,7 +263,12 @@ class GuiCheck {
             $ico = [ShortcutMaker]::EnsureIcon()
             $this.Expect(($ico.Length -gt 0 -and [System.IO.File]::Exists($ico)), 'the shortcut icon can be written', [ShortcutMaker]::LastError)
 
-            foreach ($s in @('Success', 'Quiet', 'DiskErrors', 'Locked')) { $this.RunScenario($view, $ctl, $s) }
+            $this.Expect([TaskbarIdentity]::Load(), 'the taskbar code compiles', [TaskbarIdentity]::LastError)
+            # needs a real desktop session; a build server may not have one, so the answer is reported, not judged
+            if ([TaskbarIdentity]::ForWindow($view.Win, [string]$this.Ctx.ScriptPath)) { $this.Say('  info  the window got OfficeRescue''s own taskbar id') }
+            else { $this.Say('  info  the taskbar id was not set here: ' + [TaskbarIdentity]::LastError) }
+
+            foreach ($s in @('Success', 'Quiet', 'DiskErrors', 'Locked', 'Fixes')) { $this.RunScenario($view, $ctl, $s) }
 
             # a live run, stopped half way
             $this.Say('')

@@ -438,10 +438,60 @@ class SecurityScan {
 
 # What Windows logged since this run started. Disk, file system and hardware events that appear WHILE
 # the install runs are far stronger evidence than the 30-day history.
+# Which disk a disk event is about. A USB stick or a memory card pulled out without "Eject" fills the System
+# log with the same events as a failing drive, so they only count against the drive Windows is on.
+class DiskEvents {
+    static [int] $SystemCache = -2
+
+    # The disk number an event names: "\Device\Harddisk1\DR1" in its data (any language) or "Disk 1" in its
+    # English text. -1 when it names none.
+    static [int] DiskOf([string[]]$data, [string]$message) {
+        foreach ($d in $data) {
+            $m = [regex]::Match([string]$d, '(?i)\\Device\\Harddisk(\d+)\\')
+            if ($m.Success) { return [int]$m.Groups[1].Value }
+        }
+        $m2 = [regex]::Match([string]$message, '(?i)\\Device\\Harddisk(\d+)\\')
+        if ($m2.Success) { return [int]$m2.Groups[1].Value }
+        $m3 = [regex]::Match([string]$message, '(?i)\bDisk (\d+)\b')
+        if ($m3.Success) { return [int]$m3.Groups[1].Value }
+        return -1
+    }
+
+    # The text of every data field of an event record.
+    static [string[]] DataOf([object]$record) {
+        $out = [System.Collections.Generic.List[string]]::new()
+        try { foreach ($p in $record.Properties) { $out.Add([string]$p.Value) } } catch { }
+        return $out.ToArray()
+    }
+
+    # Number of the disk that holds a drive letter, -1 when it cannot be told.
+    static [int] DiskOfDrive([string]$letter) {
+        $l = ([string]$letter).Trim().TrimEnd([char]':', [char]'\')
+        if ($l.Length -ne 1) { return -1 }
+        $part = [CimUtil]::First('MSFT_Partition', 'root\Microsoft\Windows\Storage', ("DriveLetter='" + $l + "'"))
+        if ($null -eq $part) { return -1 }
+        return [int]$part.DiskNumber
+    }
+
+    static [int] SystemDisk() {
+        if ([DiskEvents]::SystemCache -lt -1) {
+            [DiskEvents]::SystemCache = [DiskEvents]::DiskOfDrive([EnvUtil]::Get('SystemDrive'))
+        }
+        return [DiskEvents]::SystemCache
+    }
+
+    # An event counts when it is about the system disk, or when either side is unknown (better a warning too many).
+    static [bool] Counts([int]$disk, [int]$systemDisk) {
+        if ($disk -lt 0 -or $systemDisk -lt 0) { return $true }
+        return ($disk -eq $systemDisk)
+    }
+}
+
 class WatchEvent {
     [string] $Kind = ''
     [int] $EventId = 0
     [string] $Provider = ''
+    [int] $Disk = -1
     [datetime] $Time = [datetime]::MinValue
     [string] $Text = ''
 
@@ -480,6 +530,7 @@ class RunWatch {
                 $w.Kind = $kind
                 $w.EventId = [int]$e.Id
                 $w.Provider = [string]$e.ProviderName
+                if ($kind -eq 'Disk') { $w.Disk = [DiskEvents]::DiskOf([DiskEvents]::DataOf($e), [string]$e.Message) }
                 $w.Time = [datetime]$e.TimeCreated
                 $first = ([string]$e.Message -split "`r?`n")[0]
                 $w.Text = [Fmt]::Trunc($first, 160)

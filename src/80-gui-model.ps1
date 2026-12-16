@@ -137,6 +137,51 @@ class LogRow {
     [string] $Text = ''
 }
 
+# A repair the engine offers after a check (see RepairCatalog).
+class OfferRow {
+    [string] $Id = ''
+    [string] $Title = ''
+    [string] $What = ''
+    [string] $Time = ''
+    [int] $Minutes = 1
+    [bool] $Restart = $false
+    [bool] $Internet = $false
+    [bool] $Ticked = $true
+    [string] $Caution = ''
+    [string] $Reason = ''
+}
+
+# What one repair did.
+class FixRow {
+    [string] $Id = ''
+    [string] $Title = ''
+    [string] $State = ''
+    [string] $Message = ''
+    [bool] $Restart = $false
+
+    [string] Tone() {
+        switch ($this.State) {
+            'fixed' { return 'good' }
+            'clean' { return 'good' }
+            'scheduled' { return 'good' }
+            'partial' { return 'warn' }
+            'skipped' { return 'info' }
+        }
+        return 'bad'
+    }
+
+    [string] Label() {
+        switch ($this.State) {
+            'fixed' { return 'Fixed' }
+            'clean' { return 'Nothing needed fixing' }
+            'scheduled' { return 'Finishes at the next restart' }
+            'partial' { return 'Partly fixed' }
+            'skipped' { return 'Not run' }
+        }
+        return 'Not fixed'
+    }
+}
+
 # What the liveness badge should say right now.
 class LiveInfo {
     [string] $Key = 'starting'
@@ -173,7 +218,11 @@ class RunModel {
     [System.Collections.Generic.List[FindingRow]] $Findings
     [System.Collections.Generic.List[CauseRow]] $Causes
     [System.Collections.Generic.List[LogRow]] $Log
+    [System.Collections.Generic.List[OfferRow]] $Offers
+    [System.Collections.Generic.List[FixRow]] $Fixes
     [int] $LogSeq = 0
+    # 'healthy', 'broken' or 'none' once the engine has looked at Office; '' before
+    [string] $OfficeHealth = ''
 
     [string] $PhaseId = ''
     [string] $PhaseTitle = ''
@@ -219,12 +268,15 @@ class RunModel {
     [bool] $DirtyFindings = $true
     [bool] $DirtyCauses = $true
     [bool] $DirtyLog = $true
+    [bool] $DirtyOffers = $true
 
     RunModel() {
         $this.Steps = [System.Collections.Generic.List[StepRow]]::new()
         $this.Findings = [System.Collections.Generic.List[FindingRow]]::new()
         $this.Causes = [System.Collections.Generic.List[CauseRow]]::new()
         $this.Log = [System.Collections.Generic.List[LogRow]]::new()
+        $this.Offers = [System.Collections.Generic.List[OfferRow]]::new()
+        $this.Fixes = [System.Collections.Generic.List[FixRow]]::new()
     }
 
     hidden [void] Touch() { $this.Version = $this.Version + 1 }
@@ -262,6 +314,10 @@ class RunModel {
                 return 'Look for the reason'
             }
         }
+        if ($id.StartsWith('fix-', [System.StringComparison]::Ordinal)) {
+            $r = [RepairCatalog]::Find($id.Substring(4))
+            if ($null -ne $r) { return $r.Title }
+        }
         return $id
     }
 
@@ -291,10 +347,23 @@ class RunModel {
             $row = [StepRow]::new()
             $row.Id = $id
             $row.Title = $this.TitleFor($id)
-            $this.Steps.Add($row)
+            # a repair "Fix Office for me" makes on its way goes right below the step that made it
+            $at = -1
+            if ($id.StartsWith('fix-', [System.StringComparison]::Ordinal)) {
+                for ($i = 0; $i -lt $this.Steps.Count; $i++) { if ($this.Steps[$i].Id -eq $this.PhaseId) { $at = $i } }
+                if ($at -ge 0) {
+                    while (($at + 1) -lt $this.Steps.Count -and $this.Steps[$at + 1].Id.StartsWith('fix-', [System.StringComparison]::Ordinal)) { $at++ }
+                }
+            }
+            if ($at -ge 0) { $this.Steps.Insert($at + 1, $row) } else { $this.Steps.Add($row) }
         }
         if ($state -eq 'note') {
             $row.Note = $note
+            # a note from a step that is still running makes it the current step again
+            if ($row.State -eq 'start' -and $this.PhaseId -ne $id) {
+                $this.PhaseId = $id
+                $this.PhaseTitle = $row.Title
+            }
             if ($this.PhaseId -eq $id) { $this.PhaseNote = $note }
         }
         else {
@@ -360,6 +429,40 @@ class RunModel {
         }
         $this.Causes.Add($row)
         $this.DirtyCauses = $true
+    }
+
+    hidden [void] OnOffer([hashtable]$e) {
+        $row = [OfferRow]::new()
+        $row.Id = [EventData]::Text($e, 'id')
+        $row.Title = [EventData]::Text($e, 'title')
+        $row.What = [EventData]::Text($e, 'what')
+        $row.Time = [EventData]::Text($e, 'time')
+        $row.Minutes = [int][EventData]::Number($e, 'minutes')
+        $row.Restart = [EventData]::Flag($e, 'restart')
+        $row.Internet = [EventData]::Flag($e, 'internet')
+        $row.Ticked = [EventData]::Flag($e, 'ticked')
+        $row.Caution = [EventData]::Text($e, 'caution')
+        $row.Reason = [EventData]::Text($e, 'reason')
+        if ($row.Id.Length -eq 0) { return }
+        for ($i = 0; $i -lt $this.Offers.Count; $i++) {
+            if ($this.Offers[$i].Id -eq $row.Id) { $this.Offers[$i] = $row; $this.DirtyOffers = $true; return }
+        }
+        $this.Offers.Add($row)
+        $this.DirtyOffers = $true
+    }
+
+    hidden [void] OnFixed([hashtable]$e) {
+        $row = [FixRow]::new()
+        $row.Id = [EventData]::Text($e, 'id')
+        $row.Title = [EventData]::Text($e, 'title')
+        $row.State = [EventData]::Text($e, 'state')
+        $row.Message = [EventData]::Text($e, 'message')
+        $row.Restart = [EventData]::Flag($e, 'restart')
+        for ($i = 0; $i -lt $this.Fixes.Count; $i++) {
+            if ($this.Fixes[$i].Id -eq $row.Id) { $this.Fixes[$i] = $row; $this.DirtyFindings = $true; return }
+        }
+        $this.Fixes.Add($row)
+        $this.DirtyFindings = $true
     }
 
     hidden [void] OnDone([hashtable]$e, [datetime]$now) {
@@ -428,6 +531,12 @@ class RunModel {
                 $this.DirtyHeader = $true
             }
             'finding' { $this.OnFinding($e) }
+            'offer' { $this.OnOffer($e) }
+            'fixed' { $this.OnFixed($e) }
+            'health' {
+                $this.OfficeHealth = [EventData]::Text($e, 'office')
+                $this.DirtyOffers = $true
+            }
             'counts' {
                 $this.HasCounts = $true
                 $this.CountCritical = [int][EventData]::Number($e, 'critical')
@@ -599,6 +708,11 @@ class RunModel {
             }
             'install' { return 'Installing usually takes 10 to 40 minutes. Quiet stretches while setup checks its files are normal; the meter shows if it is really stuck.' }
             'verify' { return 'Almost done: checking that every app is really there.' }
+            'fix-winhealth' { return 'Windows'' repair tools often stay at one percentage for many minutes. That is normal: let them finish, and do not turn the PC off.' }
+            'fix-drive' { return 'The disk check reads the whole drive. On a big or slow disk that takes a while.' }
+            'fix-officeonline' { return 'Online Repair downloads Office again and reinstalls it. It takes about as long as a fresh install.' }
+            'fix-officequick' { return 'Quick Repair checks every Office file on this PC. It needs no internet.' }
+            'fix-space' { return 'Deleting many small temporary files takes a moment.' }
         }
         return ''
     }
@@ -628,6 +742,39 @@ class RunModel {
         return $false
     }
 
+    # Windows must restart to finish or to clear what is in the way.
+    [bool] NeedsRestart() {
+        if ($this.Restart -or $this.CauseNeedsRestart()) { return $true }
+        foreach ($x in $this.Fixes) { if ($x.Restart -and ($x.State -ne 'skipped')) { return $true } }
+        foreach ($f in $this.Findings) {
+            if ($f.Id -eq 'PEND.REBOOT' -or $f.Id -eq 'HW.VOLUME.DIRTY') { return $true }
+            if ($f.Id -eq 'PEND.FILERENAME' -and $f.Blocking) { return $true }
+        }
+        return $false
+    }
+
+    [bool] FixesFailed() {
+        foreach ($x in $this.Fixes) { if (@('failed', 'partial') -contains $x.State) { return $true } }
+        return $false
+    }
+
+    # The action the person should take after this run: 'Auto' (Fix Office for me), 'Install', or ''.
+    [string] NextAction() {
+        if (-not $this.Finished -or $this.Demo) { return '' }
+        if ($this.Outcome -eq 'cancelled' -or $this.Outcome -eq 'crashed') { return '' }
+        if ($this.Action -eq 'Clean' -and (@('ok', 'restart') -contains $this.Outcome)) { return 'Install' }
+        if ($this.Action -eq 'Auto' -and $this.Outcome -eq 'restart') {
+            # a restart between removing the old Office and installing the new one: the fix is not finished yet
+            foreach ($s in $this.Steps) { if ($s.Id -eq 'install' -and $s.State -eq 'ok') { return '' } }
+            return 'Auto'
+        }
+        if (@('Diagnose', 'Repair', 'Verify') -notcontains $this.Action) { return '' }
+        if (@('broken', 'none') -notcontains $this.OfficeHealth) { return '' }
+        if ($this.HasBlockingFinding()) { return '' }
+        if ($this.Action -eq 'Repair' -and $this.FixesFailed()) { return '' }
+        return 'Auto'
+    }
+
     # What the person should do now that the run has ended: always one plain next step.
     [string] Next() {
         if (-not $this.Finished) { return '' }
@@ -635,11 +782,27 @@ class RunModel {
         foreach ($c in $this.Causes) {
             if ($fix.Length -eq 0 -and $c.Fix.Length -gt 0) { $fix = $c.Fix }
         }
+        $tick = 'Tick what you want fixed above and press "Fix the ticked problems". Nothing changes until you do.'
+        if ($this.Demo -and $this.NeedsRestart() -and $this.Fixes.Count -gt 0) { return 'In a real run, Windows would now restart to finish the repairs. This was a demo: nothing on this PC was changed.' }
+        $next = $this.NextAction()
+        if ($this.Action -eq 'Repair') {
+            if ($this.Outcome -eq 'restart' -or ($this.Outcome -eq 'ok' -and $this.NeedsRestart())) {
+                if ($next -eq 'Auto') { return 'Save your work, then press "Restart Windows now". When Windows is back, open OfficeRescue again: it shows the next step (Fix Office for me).' }
+                return 'Save your work, then press "Restart Windows now" to finish the repairs.'
+            }
+            if ($this.Outcome -eq 'ok') {
+                if ($next -eq 'Auto') { return 'Your PC is ready. Next: press "Next: Fix Office for me".' }
+                return 'Done. Nothing else is needed.'
+            }
+            if ($this.Outcome -eq 'failed') { return 'Some repairs did not work. The list says why; "Open report" has the details.' }
+        }
         switch ($this.Outcome) {
             'ok' {
+                if ($this.Offers.Count -gt 0 -and (@('Diagnose', 'Verify') -contains $this.Action)) { return $tick }
+                if ($next -eq 'Auto') { return 'Nothing was changed. Next: press "Next: Fix Office for me".' }
                 if ($this.Action -eq 'Diagnose' -or $this.Action -eq 'ScanTemplate') { return 'Nothing was changed. Open the report to read everything that was found.' }
                 if ($this.Action -eq 'Verify') { return 'Everything you asked for is installed. Open the apps once to sign in or activate them.' }
-                if ($this.Action -eq 'Clean') { return 'Office is removed. When you are ready, go back and choose "Install Office".' }
+                if ($this.Action -eq 'Clean') { return 'Office is removed. When you are ready, press "Next: Install Office".' }
                 return 'Next: open Word or Excel and sign in or enter your product key to activate Office. OfficeRescue never activates Office for you.'
             }
             'restart' { return 'Windows must restart before Office is ready. Save your work, then press "Restart Windows now".' }
@@ -648,10 +811,13 @@ class RunModel {
         }
         $lead = ''
         if ($this.CauseNeedsRestart()) { $lead = 'Restart Windows first. ' }
+        $more = ''
+        if ($this.Offers.Count -gt 0) { $more = ' OfficeRescue can fix some of the problems it found: tick them above and press "Fix the ticked problems".' }
         if ($fix.Length -gt 0) {
-            if ($this.CauseForbidsRetry()) { return ($lead + 'Do not run it again before this is fixed: ' + $fix) }
-            return ($lead + $fix)
+            if ($this.CauseForbidsRetry()) { return ($lead + 'Do not run it again before this is fixed: ' + $fix + $more) }
+            return ($lead + $fix + $more)
         }
+        if ($this.Offers.Count -gt 0) { return ($lead + 'OfficeRescue found problems it can fix. ' + $tick) }
         if ($lead.Length -gt 0) { return ($lead + 'Then run OfficeRescue again.') }
         return 'Open the report and send it to whoever is helping you. The details below show what happened.'
     }
@@ -663,6 +829,8 @@ class RunModel {
         if ($this.Message.Length -gt 0) { $lines.Add($this.Message) }
         foreach ($c in $this.Causes) { $lines.Add('Cause (' + $c.StrengthText() + '): ' + $c.Title + ' - ' + $c.Fix) }
         foreach ($f in $this.Findings) { $lines.Add('[' + $f.Severity + '] ' + $f.Title) }
+        foreach ($x in $this.Fixes) { $lines.Add('[' + $x.Label() + '] ' + $x.Title + ': ' + $x.Message) }
+        foreach ($o in $this.Offers) { $lines.Add('Can fix: ' + $o.Title) }
         if ($this.ReportTxt.Length -gt 0) { $lines.Add('Report: ' + $this.ReportTxt) }
         return ($lines.ToArray() -join [Environment]::NewLine)
     }

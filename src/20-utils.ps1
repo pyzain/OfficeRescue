@@ -578,6 +578,17 @@ class NetUtil {
     }
 
     # Any HTTP answer (even 404) proves routing + TLS + proxy path. Returns the Date header for clock checks.
+    # Minutes this PC's clock is ahead of a server's HTTP "Date" header (negative: behind). NaN when unreadable.
+    static [double] SkewMinutes([string]$dateHeader) {
+        $result = [double]::NaN
+        $dt = [datetime]::MinValue
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([datetime]::TryParse($dateHeader, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) {
+            $result = ([datetime]::UtcNow - $dt).TotalMinutes
+        }
+        return $result
+    }
+
     static [hashtable] HttpProbe([string]$url, [int]$timeoutMs) {
         $r = @{ Answered = $false; Status = 0; Ms = -1; Date = ''; Error = ''; ViaProxy = $false }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()

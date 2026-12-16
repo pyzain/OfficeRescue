@@ -1,3 +1,69 @@
+# Lines of the Windows hosts file that point Microsoft names somewhere else. Privacy "blocker" tools add
+# them. Only the names Office setup, sign-in and Windows repair need are a problem; blocked telemetry is not,
+# so the repair leaves those lines alone.
+class HostsFile {
+    static [string] Path() {
+        return [EnvUtil]::Join([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'System32\drivers\etc'), 'hosts')
+    }
+
+    static [bool] Needed([string]$name) {
+        $n = ([string]$name).Trim().TrimEnd([char]'.').ToLowerInvariant()
+        if ($n -match '(^|\.)officecdn\.microsoft\.com(\.edgesuite\.net)?$') { return $true }
+        if ($n -match '(^|\.)officeapps\.live\.com$') { return $true }
+        if ($n -match '(^|\.)(config\.office\.com|office\.com|officeclient\.microsoft\.com|officeredir\.microsoft\.com)$') { return $true }
+        if ($n -match '^(go\.microsoft\.com|download\.microsoft\.com|aka\.ms)$') { return $true }
+        if ($n -match '(^|\.)(login\.microsoftonline\.com|login\.live\.com|account\.live\.com)$') { return $true }
+        if ($n -match '(^|\.)(windowsupdate\.com|update\.microsoft\.com|delivery\.mp\.microsoft\.com)$') { return $true }
+        return $false
+    }
+
+    # The address and the names of a line; empty when the line is blank or a comment.
+    static [string[]] Tokens([string]$line) {
+        $t = ([string]$line).Trim()
+        if ($t.Length -eq 0 -or $t.StartsWith('#')) { return [string[]]@() }
+        $hash = $t.IndexOf('#')
+        if ($hash -ge 0) { $t = $t.Substring(0, $hash).Trim() }
+        return [string[]]$t.Split([char[]]@(' ', [char]9), [System.StringSplitOptions]::RemoveEmptyEntries)
+    }
+
+    static [bool] IsNullAddress([string]$address) {
+        return [bool]($address -match '^(0\.0\.0\.0|127\.\d+\.\d+\.\d+|::1|::)$')
+    }
+
+    # 'office' (blocks a name Office needs), 'block' (blocks another Microsoft name), 'map' (sends a Microsoft
+    # name to another address) or '' for every other line.
+    static [string] Kind([string]$line) {
+        $tokens = [HostsFile]::Tokens($line)
+        if ($tokens.Length -lt 2) { return '' }
+        $names = $tokens[1..($tokens.Length - 1)]
+        if ((($names -join ' ')) -notmatch '(?i)microsoft|office|live\.com|windowsupdate|msedge|azureedge|msft|msocdn|sharepoint|onedrive|akamai|aka\.ms') { return '' }
+        if (-not [HostsFile]::IsNullAddress($tokens[0])) { return 'map' }
+        foreach ($n in $names) { if ([HostsFile]::Needed($n)) { return 'office' } }
+        return 'block'
+    }
+
+    static [string] Names([string]$line) {
+        $tokens = [HostsFile]::Tokens($line)
+        if ($tokens.Length -lt 2) { return '' }
+        return ($tokens[1..($tokens.Length - 1)] -join ' ')
+    }
+
+    # The file with every line that blocks a name Office needs turned into a comment. Other names on the same
+    # line stay blocked on a new line of their own, so a privacy choice is kept.
+    static [string[]] Unblock([string[]]$lines, [string]$note) {
+        $out = [System.Collections.Generic.List[string]]::new()
+        foreach ($l in $lines) {
+            if ([HostsFile]::Kind($l) -ne 'office') { $out.Add($l); continue }
+            $tokens = [HostsFile]::Tokens($l)
+            $keep = [System.Collections.Generic.List[string]]::new()
+            foreach ($n in $tokens[1..($tokens.Length - 1)]) { if (-not [HostsFile]::Needed($n)) { $keep.Add($n) } }
+            $out.Add('# ' + $note + ': ' + $l.Trim())
+            if ($keep.Count -gt 0) { $out.Add($tokens[0] + ' ' + ($keep.ToArray() -join ' ')) }
+        }
+        return $out.ToArray()
+    }
+}
+
 class NetCheck : DiagCheck {
     NetCheck([Ctx]$ctx) {
         $this.Ctx = $ctx; $this.Name = 'net'; $this.Title = 'Network, proxy, TLS and clock'; $this.Category = 'Network'; $this.Quick = $true
@@ -25,15 +91,7 @@ class NetCheck : DiagCheck {
         return $s
     }
 
-    hidden [double] SkewMinutes([string]$dateHeader) {
-        $result = [double]::NaN
-        $dt = [datetime]::MinValue
-        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
-        if ([datetime]::TryParse($dateHeader, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) {
-            $result = ([datetime]::UtcNow - $dt).TotalMinutes
-        }
-        return $result
-    }
+    hidden [double] SkewMinutes([string]$dateHeader) { return [NetUtil]::SkewMinutes($dateHeader) }
 
     [void] Run() {
         $ie = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
@@ -148,32 +206,36 @@ class NetCheck : DiagCheck {
         $this.Fact('Proxy environment variables set', $envProxies.ToArray())
 
         # hosts file: privacy "blockers" often null-route Microsoft domains
-        $hostsPath = [EnvUtil]::Join([EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'System32\drivers\etc'), 'hosts')
+        $hostsPath = [HostsFile]::Path()
+        $needed = [System.Collections.Generic.List[string]]::new()
         $blocked = [System.Collections.Generic.List[string]]::new()
         $mapped = [System.Collections.Generic.List[string]]::new()
         if ([System.IO.File]::Exists($hostsPath)) {
             foreach ($line in [System.IO.File]::ReadAllLines($hostsPath)) {
-                $t = $line.Trim()
-                if ($t.Length -eq 0 -or $t.StartsWith('#')) { continue }
-                $hash = $t.IndexOf('#')
-                if ($hash -ge 0) { $t = $t.Substring(0, $hash).Trim() }
-                if ($t -notmatch '(?i)microsoft|office|live\.com|windowsupdate|msedge|azureedge|msft|msocdn|sharepoint|onedrive|akamai') { continue }
-                $tokens = $t.Split([char[]]@(' ', [char]9), [System.StringSplitOptions]::RemoveEmptyEntries)
-                if ($tokens.Length -lt 2) { continue }
-                $names = ($tokens[1..($tokens.Length - 1)] -join ' ')
-                if ($tokens[0] -match '^(0\.0\.0\.0|127\.\d+\.\d+\.\d+|::1|::)$') { $blocked.Add($names) } else { $mapped.Add($names) }
+                switch ([HostsFile]::Kind($line)) {
+                    'office' { $needed.Add([HostsFile]::Names($line)) }
+                    'block' { $blocked.Add([HostsFile]::Names($line)) }
+                    'map' { $mapped.Add([HostsFile]::Names($line)) }
+                }
             }
         }
-        $this.Fact('hosts-file entries that null-route Microsoft/Office names', $blocked.Count)
+        $this.Fact('hosts-file entries that null-route names Office needs', $needed.Count)
+        $this.Fact('hosts-file entries that null-route other Microsoft names', $blocked.Count)
         $this.Fact('hosts-file entries that redirect Microsoft/Office names', $mapped.Count)
-        if ($blocked.Count -gt 0) {
+        if ($needed.Count -gt 0 -or $blocked.Count -gt 0) {
             $shown = [System.Collections.Generic.List[string]]::new()
+            foreach ($b in $needed) { if ($shown.Count -lt 15) { $shown.Add('blocked, needed by Office: ' + $b) } }
             foreach ($b in $blocked) { if ($shown.Count -lt 15) { $shown.Add('blocked: ' + $b) } }
             $this.Ctx.Report.AddExcerpt('hosts file (Microsoft-related entries, addresses removed)', $shown.ToArray())
-            $this.Note('NET.HOSTS.BLOCK', [Severity]::Fail, ([string]$blocked.Count + ' hosts-file entries null-route Microsoft/Office domains'), 'Privacy/telemetry "blocker" tools write these. If one covers an Office download host, Click-to-Run cannot fetch its files.', 'Remove or comment out those lines in the hosts file (an admin edit), then retry.')
+        }
+        if ($needed.Count -gt 0) {
+            $this.Note('NET.HOSTS.BLOCK', [Severity]::Fail, ([string]$needed.Count + ' hosts-file entries block servers Office needs'), 'Privacy or "blocker" tools write these lines. They stop Office from downloading its files, signing in, or Windows from getting repair files.', 'Let OfficeRescue turn those lines off (it keeps a copy of the file and leaves your other blocks alone), or remove them from the hosts file yourself.')
         }
         elseif ($mapped.Count -gt 0) {
             $this.Note('NET.HOSTS.MAP', [Severity]::Warn, ([string]$mapped.Count + ' hosts-file entries redirect Microsoft/Office names'), 'Unexpected redirects can send downloads to the wrong server.', 'Review the hosts file.')
+        }
+        if ($blocked.Count -gt 0) {
+            $this.Note('NET.HOSTS.PRIVACY', [Severity]::Info, ([string]$blocked.Count + ' hosts-file entries block other Microsoft services (usually telemetry)'), 'A privacy tool added them. They do not affect installing or repairing Office.', '')
         }
 
         # TLS 1.2 must not be switched off for the client side
@@ -219,6 +281,15 @@ class TempCheck : DiagCheck {
         $this.Fact('Win32 long paths enabled', ([RegUtil]::GetInt('HKLM', '64', 'SYSTEM\CurrentControlSet\Control\FileSystem', 'LongPathsEnabled', 0) -eq 1))
         $sysTemp = [EnvUtil]::Join([EnvUtil]::Get('SystemRoot'), 'Temp')
         $this.Fact('Windows\Temp exists', [System.IO.Directory]::Exists($sysTemp))
+        # what "Free up disk space" would free; only for a full check, it reads a few folders for some seconds
+        if ($this.Ctx.Mode -eq 'Diagnose' -and $this.Ctx.IsAdmin) {
+            $this.Ctx.Freeable = [TempSweep]::Freeable()
+            $this.Fact('Temporary files OfficeRescue can clear', [Fmt]::Bytes([double]$this.Ctx.Freeable))
+            if (-not $this.Ctx.Report.Has('ENV.OTHERUSER')) {
+                $this.Ctx.Recycle = [TempSweep]::RecycleBytes()
+                if ($this.Ctx.Recycle -ge 0) { $this.Fact('Recycle Bin', [Fmt]::Bytes([double]$this.Ctx.Recycle)) }
+            }
+        }
     }
 }
 

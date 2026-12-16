@@ -2,13 +2,13 @@
 
 **[OfficeRescue-Setup.exe](https://github.com/pyzain/OfficeRescue/releases/download/v@@VERSION@@/OfficeRescue-Setup.exe)** for Windows 10 and 11. Open it and follow the pages; at the end OfficeRescue opens.
 
-OfficeRescue fixes Microsoft Office installs that will not finish. It checks the PC, removes the broken Office the official way, installs a fresh copy, and shows at every moment whether anything is really happening. It never activates, cracks or licenses Office.
+OfficeRescue fixes Microsoft Office installs that will not finish. It checks the PC and repairs what stands in the way, removes the broken Office the official way, installs a fresh copy, and shows at every moment whether anything is really happening. It never activates, cracks or licenses Office.
 
 ### Install in 3 steps
 
 1. Download `OfficeRescue-Setup.exe` (above). If your browser asks whether to keep the file, choose **Keep**.
 2. Open it. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**.
-3. Follow the pages. If Windows asks "Do you want to allow this app to make changes?", click **Yes**, then press **Fix Office** in the window.
+3. Follow the pages. If Windows asks "Do you want to allow this app to make changes?", click **Yes**, then press **Check this PC** in the window. Tick what it offers to fix, then choose **Step 2: Fix Office for me**.
 
 ### Why does Windows warn about it?
 
@@ -22,7 +22,7 @@ Get-FileHash .\OfficeRescue-Setup.exe -Algorithm SHA256
 
 ### Already installed?
 
-Open the new `OfficeRescue-Setup.exe` over it. There is nothing to uninstall first: Setup updates the copy that is there, in the same folder, and puts back anything that went missing. Close OfficeRescue first if it is open.
+Open the new `OfficeRescue-Setup.exe` over it. There is nothing to uninstall first: Setup updates the copy that is there, in the same folder, and puts back anything that went missing. Close OfficeRescue first if it is open. If you pinned OfficeRescue to the taskbar before version 2.1, unpin it and pin it again once, so the taskbar shows OfficeRescue's own icon.
 
 ### To remove it
 
