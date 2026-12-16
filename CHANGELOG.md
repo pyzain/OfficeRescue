@@ -11,6 +11,9 @@ Added
 
 Changed
 - The start page leads with **Step 1: Check and fix this PC** (selected), then **Step 2: Fix Office for me**.
+- **More options** shows only the options that do something for the chosen action: "Deeper checks" for the check; preview, kept download, restore point, leftovers, Microsoft's setup window and the Excel file for "Fix Office for me"; preview, kept download, setup window and the Excel file for "Install Office"; preview, restore point and leftovers for "Remove Office"; none for "Check and repair my Office". A box ticked under another action no longer counts. To see which Office an Excel file needs, use **Tools > Check which Office an Excel file needs**.
+- **Remove Office** in the window now also removes stubborn leftovers by hand when Microsoft's own tools leave some, as "Fix Office for me" does (and as the help already said). Tick **Do not remove stubborn leftovers by hand** to use Microsoft's tools only.
+- "Deeper checks" said it adds a disk speed test; that test always runs. It reads 90 days of events and checks every Windows system file (sfc /verifyonly), which can take 10 minutes or more.
 - OfficeRescue's window has its own taskbar button with its icon, instead of Windows PowerShell's, and **Pin to taskbar** pins OfficeRescue. If you pinned an earlier version, unpin it and pin it again once.
 - A check of a PC whose Office works no longer tells you to run **Fix Office for me** (which reinstalls it). It says Office looks healthy, and points to **Check and repair my Office** for apps that crash.
 - Disk events are counted per drive. Events from a USB stick or memory card no longer count against the drive Windows is on, and reads or writes that Windows retried successfully (event 153) are a warning, not a failure.

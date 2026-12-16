@@ -294,7 +294,7 @@ class Cleaner {
         # step 3: manual removal of what the official tools left behind
         $manual = ($c.Aggressive -or $c.Escalate)
         if ($manual -and ($still -or $c.DryRun) -and -not $c.Cancelled()) {
-            if ($still -and -not $c.Aggressive) { [Ui]::Warn('The official tools left traces behind, so the documented manual removal runs next.') }
+            if ($still) { [Ui]::Warn('The official tools left traces behind, so the documented manual removal runs next.') }
             [EventBus]::Phase('clean', 'note', 'Step 3 of 3: removing what is left by hand')
             $this.Manual($acts)
             if (-not $c.DryRun) { $still = $this.Traces() }

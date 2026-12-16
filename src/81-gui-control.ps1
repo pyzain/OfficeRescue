@@ -43,6 +43,35 @@ class LaunchOptions {
         return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action)
     }
 
+    # The "More options" that do something for an action. The window shows only these.
+    #   Preview: -DryRun                 Keep: -KeepSource (the download is removed after the install)
+    #   Deep: -Deep (only the full check reads 90 days of events and runs sfc /verifyonly)
+    #   NoRestore: -NoRestorePoint (made before Office is removed)
+    #   NoEscalate: no removal of leftovers by hand    Silent: -Silent (Microsoft's setup window)
+    #   Template: -TemplatePath (decides which Office is installed)
+    static [string[]] OptionsFor([string]$action) {
+        switch ($action) {
+            'Diagnose' { return [string[]]@('Deep') }
+            'Auto' { return [string[]]@('Preview', 'Keep', 'NoRestore', 'NoEscalate', 'Silent', 'Template') }
+            'Install' { return [string[]]@('Preview', 'Keep', 'Silent', 'Template') }
+            'Clean' { return [string[]]@('Preview', 'NoRestore', 'NoEscalate') }
+            'ScanTemplate' { return [string[]]@('Template') }
+        }
+        return [string[]]@()
+    }
+
+    # Clears what does nothing for the chosen action: a box ticked under another action stays hidden and off.
+    [void] DropUnused() {
+        $use = [LaunchOptions]::OptionsFor($this.Action)
+        if ($use -notcontains 'Preview') { $this.DryRun = $false }
+        if ($use -notcontains 'Keep') { $this.KeepSource = $false }
+        if ($use -notcontains 'Deep') { $this.Deep = $false }
+        if ($use -notcontains 'NoRestore') { $this.NoRestorePoint = $false }
+        if ($use -notcontains 'NoEscalate') { $this.NoEscalate = $false }
+        if ($use -notcontains 'Silent') { $this.Silent = $false }
+        if ($use -notcontains 'Template') { $this.TemplatePath = '' }
+    }
+
     # The ticked repairs, in the order they run.
     [RepairInfo[]] FixList() {
         $out = [System.Collections.Generic.List[RepairInfo]]::new()
@@ -96,7 +125,10 @@ class LaunchOptions {
                 foreach ($r in $this.FixList()) { $names.Add($r.Title) }
                 $what = 'Fix: ' + ($names.ToArray() -join ', ') + '.'
             }
-            'Clean' { $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.' }
+            'Clean' {
+                $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.'
+                if ($this.NoEscalate) { $what = 'Remove Microsoft Office with Microsoft''s own tools only. Nothing is installed.' }
+            }
             'Install' { $what = 'Install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', without removing anything first.' }
             'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed, and offer Microsoft''s own repair for Office.' }
             'ScanTemplate' { $what = 'Read the Excel file and report the Office version it needs.' }
@@ -218,6 +250,7 @@ class LaunchOptions {
         if ($this.Deep) { $a.Add('-Deep') }
         if ($this.NoRestorePoint) { $a.Add('-NoRestorePoint') }
         if ($this.NoEscalate) { $a.Add('-NoEscalate') }
+        elseif ($this.Action -eq 'Clean' -and -not $this.IsDemo()) { $a.Add('-Aggressive') }
         if ($this.Silent) { $a.Add('-Silent') }
         if ($this.Force) { $a.Add('-Force') }
         if ($this.IsDemo()) {

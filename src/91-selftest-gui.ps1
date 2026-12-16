@@ -320,6 +320,40 @@ class GuiSelfTest {
         [SelfTest]::Lacks('no parent pid when none is given', $b, '-ParentPid')
         [SelfTest]::Lacks('no demo switches for a real run', $b, '-Demo')
         [SelfTest]::Lacks('no dry-run unless asked', $b, '-DryRun')
+        [SelfTest]::Lacks('Fix Office for me does not ask for the manual removal itself (the engine does it by default)', $b, '-Aggressive')
+
+        # "More options": each action shows, and passes on, only the options that do something for it
+        [SelfTest]::Eq('the check offers only the deeper checks', ([LaunchOptions]::OptionsFor('Diagnose') -join ','), 'Deep')
+        [SelfTest]::Eq('"Check and repair my Office" has no options', [LaunchOptions]::OptionsFor('Verify').Length, 0)
+        [SelfTest]::Eq('Remove Office: preview, restore point, leftovers', ([LaunchOptions]::OptionsFor('Clean') -join ','), 'Preview,NoRestore,NoEscalate')
+        [SelfTest]::Lacks('Remove Office has no Excel file', ([LaunchOptions]::OptionsFor('Clean') -join ','), 'Template')
+        [SelfTest]::Has('Install Office takes the Excel file', ([LaunchOptions]::OptionsFor('Install') -join ','), 'Template')
+        [SelfTest]::Lacks('...but not the restore point (nothing is removed)', ([LaunchOptions]::OptionsFor('Install') -join ','), 'NoRestore')
+        [SelfTest]::Eq('Fix Office for me has all but the deeper checks', [LaunchOptions]::OptionsFor('Auto').Length, 6)
+        $d = [LaunchOptions]::new()
+        $d.Action = 'Diagnose'
+        $d.DryRun = $true
+        $d.KeepSource = $true
+        $d.Deep = $true
+        $d.NoEscalate = $true
+        $d.TemplatePath = 'Z:\gone.xlsx'
+        $d.DropUnused()
+        [SelfTest]::Check('boxes ticked under another action do not count for the check', ((-not $d.DryRun) -and (-not $d.KeepSource) -and (-not $d.NoEscalate) -and $d.TemplatePath.Length -eq 0), '')
+        [SelfTest]::Check('...the deeper checks still do', $d.Deep, '')
+        [SelfTest]::Eq('...so a hidden Excel file cannot block the start', $d.Problems().Length, 0)
+        $r = [LaunchOptions]::new()
+        $r.Action = 'Clean'
+        $r.Deep = $true
+        $r.DropUnused()
+        $rm = ' ' + (($r.ToArgs('x.ps1', '', '', '', 0)) -join ' ') + ' '
+        [SelfTest]::Has('Remove Office clears stubborn leftovers by hand', $rm, ' -Aggressive ')
+        [SelfTest]::Lacks('...and the deeper checks are not passed on', $rm, '-Deep')
+        [SelfTest]::Has('...the summary says leftovers go too', $r.Summary(), 'its leftovers')
+        $r.NoEscalate = $true
+        $rm = ' ' + (($r.ToArgs('x.ps1', '', '', '', 0)) -join ' ') + ' '
+        [SelfTest]::Lacks('...unless "official removal only" is ticked', $rm, '-Aggressive')
+        [SelfTest]::Has('...which is passed on', $rm, ' -NoEscalate ')
+        [SelfTest]::Has('...and the summary says so', $r.Summary(), 'own tools only')
     }
 
     # the "can fix" list, repair runs and what comes next

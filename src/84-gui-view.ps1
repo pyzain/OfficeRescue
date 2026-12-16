@@ -337,6 +337,7 @@ class WpfView : GuiView {
         $o.NoRestorePoint = ($this.N['OptNoRestore'].IsChecked -eq $true)
         $o.NoEscalate = ($this.N['OptNoEscalate'].IsChecked -eq $true)
         $o.Silent = ($this.N['OptSilent'].IsChecked -eq $true)
+        $o.DropUnused()
         return $o
     }
 
@@ -394,6 +395,15 @@ class WpfView : GuiView {
             $this.LastProduct = $prod
             $this.ApplyProduct($prod)
         }
+        $use = [LaunchOptions]::OptionsFor($action)
+        $this.Vis('OptionsCard', ($use.Length -gt 0))
+        $this.Vis('OptPreview', ($use -contains 'Preview'))
+        $this.Vis('OptKeep', ($use -contains 'Keep'))
+        $this.Vis('OptDeep', ($use -contains 'Deep'))
+        $this.Vis('OptNoRestore', ($use -contains 'NoRestore'))
+        $this.Vis('OptNoEscalate', ($use -contains 'NoEscalate'))
+        $this.Vis('OptSilent', ($use -contains 'Silent'))
+        $this.Vis('TemplatePanel', ($use -contains 'Template'))
         $full = ($action -ne 'Verify')
         $this.N['ProductBox'].IsEnabled = $full
         $this.N['LangBox'].IsEnabled = $full

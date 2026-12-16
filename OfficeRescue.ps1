@@ -63,8 +63,8 @@
     Show what would be changed without changing anything (no downloads, no deletions, no installs).
 
 .PARAMETER Deep
-    Diagnose: widen the event-log window to 90 days, add a short disk write-speed test and the slow
-    System File Checker pass.
+    Diagnose: widen the event-log window to 90 days and add the slow System File Checker pass
+    (sfc /verifyonly, often 10 minutes or more).
 
 .PARAMETER Yes
     Answer "yes" to the confirmation prompts (unattended runs).
@@ -6106,7 +6106,7 @@ class Cleaner {
         # step 3: manual removal of what the official tools left behind
         $manual = ($c.Aggressive -or $c.Escalate)
         if ($manual -and ($still -or $c.DryRun) -and -not $c.Cancelled()) {
-            if ($still -and -not $c.Aggressive) { [Ui]::Warn('The official tools left traces behind, so the documented manual removal runs next.') }
+            if ($still) { [Ui]::Warn('The official tools left traces behind, so the documented manual removal runs next.') }
             [EventBus]::Phase('clean', 'note', 'Step 3 of 3: removing what is left by hand')
             $this.Manual($acts)
             if (-not $c.DryRun) { $still = $this.Traces() }
@@ -9096,6 +9096,35 @@ class LaunchOptions {
         return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action)
     }
 
+    # The "More options" that do something for an action. The window shows only these.
+    #   Preview: -DryRun                 Keep: -KeepSource (the download is removed after the install)
+    #   Deep: -Deep (only the full check reads 90 days of events and runs sfc /verifyonly)
+    #   NoRestore: -NoRestorePoint (made before Office is removed)
+    #   NoEscalate: no removal of leftovers by hand    Silent: -Silent (Microsoft's setup window)
+    #   Template: -TemplatePath (decides which Office is installed)
+    static [string[]] OptionsFor([string]$action) {
+        switch ($action) {
+            'Diagnose' { return [string[]]@('Deep') }
+            'Auto' { return [string[]]@('Preview', 'Keep', 'NoRestore', 'NoEscalate', 'Silent', 'Template') }
+            'Install' { return [string[]]@('Preview', 'Keep', 'Silent', 'Template') }
+            'Clean' { return [string[]]@('Preview', 'NoRestore', 'NoEscalate') }
+            'ScanTemplate' { return [string[]]@('Template') }
+        }
+        return [string[]]@()
+    }
+
+    # Clears what does nothing for the chosen action: a box ticked under another action stays hidden and off.
+    [void] DropUnused() {
+        $use = [LaunchOptions]::OptionsFor($this.Action)
+        if ($use -notcontains 'Preview') { $this.DryRun = $false }
+        if ($use -notcontains 'Keep') { $this.KeepSource = $false }
+        if ($use -notcontains 'Deep') { $this.Deep = $false }
+        if ($use -notcontains 'NoRestore') { $this.NoRestorePoint = $false }
+        if ($use -notcontains 'NoEscalate') { $this.NoEscalate = $false }
+        if ($use -notcontains 'Silent') { $this.Silent = $false }
+        if ($use -notcontains 'Template') { $this.TemplatePath = '' }
+    }
+
     # The ticked repairs, in the order they run.
     [RepairInfo[]] FixList() {
         $out = [System.Collections.Generic.List[RepairInfo]]::new()
@@ -9149,7 +9178,10 @@ class LaunchOptions {
                 foreach ($r in $this.FixList()) { $names.Add($r.Title) }
                 $what = 'Fix: ' + ($names.ToArray() -join ', ') + '.'
             }
-            'Clean' { $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.' }
+            'Clean' {
+                $what = 'Remove Microsoft Office and its leftovers. Nothing is installed.'
+                if ($this.NoEscalate) { $what = 'Remove Microsoft Office with Microsoft''s own tools only. Nothing is installed.' }
+            }
             'Install' { $what = 'Install ' + $this.AppsLabel() + ' from ' + $this.ProductLabel() + ', without removing anything first.' }
             'Verify' { $what = 'Check that ' + $this.AppsLabel() + ' are installed, and offer Microsoft''s own repair for Office.' }
             'ScanTemplate' { $what = 'Read the Excel file and report the Office version it needs.' }
@@ -9271,6 +9303,7 @@ class LaunchOptions {
         if ($this.Deep) { $a.Add('-Deep') }
         if ($this.NoRestorePoint) { $a.Add('-NoRestorePoint') }
         if ($this.NoEscalate) { $a.Add('-NoEscalate') }
+        elseif ($this.Action -eq 'Clean' -and -not $this.IsDemo()) { $a.Add('-Aggressive') }
         if ($this.Silent) { $a.Add('-Silent') }
         if ($this.Force) { $a.Add('-Force') }
         if ($this.IsDemo()) {
@@ -9786,7 +9819,8 @@ class GuiXaml {
             'ActAuto', 'ActDiagnose', 'ActClean', 'ActInstall', 'ActVerify',
             'InstallCard', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
             'AddVisio', 'AddProject', 'LangBox', 'ArchBox',
-            'MoreOptions', 'OptPreview', 'OptKeep', 'OptDeep', 'OptNoRestore', 'OptNoEscalate', 'OptSilent', 'TemplateBox', 'TemplateBrowse',
+            'OptionsCard', 'MoreOptions', 'OptPreview', 'OptKeep', 'OptDeep', 'OptNoRestore', 'OptNoEscalate', 'OptSilent',
+            'TemplatePanel', 'TemplateBox', 'TemplateBrowse',
             'HomeSummary', 'HomeStatus', 'ToolsBtn', 'DemoBtn', 'StartBtn',
             'RunPage', 'RightScroll', 'Banner', 'BannerTitle', 'BannerSub', 'LiveHead', 'LiveDetail', 'BeatLine',
             'StepsPanel', 'PlanCard', 'PlanText',
@@ -10066,24 +10100,26 @@ class GuiXaml {
               </StackPanel>
             </Border>
 
-            <Border Style="{StaticResource Card}">
+            <Border x:Name="OptionsCard" Style="{StaticResource Card}">
               <Expander x:Name="MoreOptions" Header="More options" FontWeight="SemiBold" IsExpanded="False">
                 <StackPanel Margin="0,10,0,0" TextElement.FontWeight="Normal">
                   <CheckBox x:Name="OptPreview" Content="Preview only: show what would happen, change nothing" Margin="0,0,0,6"/>
                   <CheckBox x:Name="OptKeep" Content="Keep the downloaded Office files (to install on a second PC)" Margin="0,0,0,6"/>
-                  <CheckBox x:Name="OptDeep" Content="Deeper checks (slower: 90 days of events, a disk speed test)" Margin="0,0,0,6"/>
-                  <CheckBox x:Name="OptNoRestore" Content="Do not create a Windows restore point first" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="OptDeep" Content="Deeper checks (slower: 90 days of events and a check of every Windows system file, often 10 minutes or more)" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="OptNoRestore" Content="Do not create a Windows restore point before Office is removed" Margin="0,0,0,6"/>
                   <CheckBox x:Name="OptNoEscalate" Content="Do not remove stubborn leftovers by hand (official removal only)" Margin="0,0,0,6"/>
-                  <CheckBox x:Name="OptSilent" Content="Hide Microsoft's own setup window while installing" Margin="0,0,0,10"/>
-                  <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue picks a version that supports its formulas" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="*"/>
-                      <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="TemplateBox" Padding="6,5" VerticalContentAlignment="Center"/>
-                    <Button x:Name="TemplateBrowse" Grid.Column="1" Content="Browse" Style="{StaticResource BtnGhost}" Padding="14,5"/>
-                  </Grid>
+                  <CheckBox x:Name="OptSilent" Content="Hide Microsoft's own setup window while installing" Margin="0,0,0,6"/>
+                  <StackPanel x:Name="TemplatePanel" Margin="0,4,0,0">
+                    <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue picks a version that supports its formulas" Style="{StaticResource Small}" Margin="0,0,0,3" TextWrapping="Wrap"/>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <TextBox x:Name="TemplateBox" Padding="6,5" VerticalContentAlignment="Center"/>
+                      <Button x:Name="TemplateBrowse" Grid.Column="1" Content="Browse" Style="{StaticResource BtnGhost}" Padding="14,5"/>
+                    </Grid>
+                  </StackPanel>
                 </StackPanel>
               </Expander>
             </Border>
@@ -11026,6 +11062,7 @@ class WpfView : GuiView {
         $o.NoRestorePoint = ($this.N['OptNoRestore'].IsChecked -eq $true)
         $o.NoEscalate = ($this.N['OptNoEscalate'].IsChecked -eq $true)
         $o.Silent = ($this.N['OptSilent'].IsChecked -eq $true)
+        $o.DropUnused()
         return $o
     }
 
@@ -11083,6 +11120,15 @@ class WpfView : GuiView {
             $this.LastProduct = $prod
             $this.ApplyProduct($prod)
         }
+        $use = [LaunchOptions]::OptionsFor($action)
+        $this.Vis('OptionsCard', ($use.Length -gt 0))
+        $this.Vis('OptPreview', ($use -contains 'Preview'))
+        $this.Vis('OptKeep', ($use -contains 'Keep'))
+        $this.Vis('OptDeep', ($use -contains 'Deep'))
+        $this.Vis('OptNoRestore', ($use -contains 'NoRestore'))
+        $this.Vis('OptNoEscalate', ($use -contains 'NoEscalate'))
+        $this.Vis('OptSilent', ($use -contains 'Silent'))
+        $this.Vis('TemplatePanel', ($use -contains 'Template'))
         $full = ($action -ne 'Verify')
         $this.N['ProductBox'].IsEnabled = $full
         $this.N['LangBox'].IsEnabled = $full
@@ -12123,6 +12169,21 @@ class GuiCheck {
             $this.Expect($view.N['AppsPanel'].Children.Count -eq [AppCatalog]::All().Length, 'one tick box per Office app', 'wrong number of boxes')
             $this.Expect($view.N['ProductBox'].Items.Count -gt [Catalog]::All().Length, 'the product list is filled', 'too few items')
             $this.Picture($view, 'home')
+
+            # "More options" shows only what applies to the chosen action
+            $view.N['ActDiagnose'].IsChecked = $true
+            $view.SyncHome()
+            $onlyDeep = ($view.N['OptDeep'].Visibility -eq 'Visible') -and ($view.N['OptPreview'].Visibility -ne 'Visible') -and ($view.N['TemplatePanel'].Visibility -ne 'Visible')
+            $this.Expect($onlyDeep, 'the check shows only "Deeper checks" under More options', 'other options are visible')
+            $view.N['ActVerify'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect($view.N['OptionsCard'].Visibility -ne 'Visible', '"Check and repair my Office" has no More options', 'the card is visible')
+            $view.N['ActClean'].IsChecked = $true
+            $view.SyncHome()
+            $cleanOpts = ($view.N['OptNoEscalate'].Visibility -eq 'Visible') -and ($view.N['OptNoRestore'].Visibility -eq 'Visible') -and ($view.N['OptKeep'].Visibility -ne 'Visible') -and ($view.N['TemplatePanel'].Visibility -ne 'Visible')
+            $this.Expect($cleanOpts, 'Remove Office shows only its own options', 'wrong options are visible')
+            $view.N['ActDiagnose'].IsChecked = $true
+            $view.SyncHome()
 
             $ico = [ShortcutMaker]::EnsureIcon()
             $this.Expect(($ico.Length -gt 0 -and [System.IO.File]::Exists($ico)), 'the shortcut icon can be written', [ShortcutMaker]::LastError)
@@ -13420,6 +13481,40 @@ class GuiSelfTest {
         [SelfTest]::Lacks('no parent pid when none is given', $b, '-ParentPid')
         [SelfTest]::Lacks('no demo switches for a real run', $b, '-Demo')
         [SelfTest]::Lacks('no dry-run unless asked', $b, '-DryRun')
+        [SelfTest]::Lacks('Fix Office for me does not ask for the manual removal itself (the engine does it by default)', $b, '-Aggressive')
+
+        # "More options": each action shows, and passes on, only the options that do something for it
+        [SelfTest]::Eq('the check offers only the deeper checks', ([LaunchOptions]::OptionsFor('Diagnose') -join ','), 'Deep')
+        [SelfTest]::Eq('"Check and repair my Office" has no options', [LaunchOptions]::OptionsFor('Verify').Length, 0)
+        [SelfTest]::Eq('Remove Office: preview, restore point, leftovers', ([LaunchOptions]::OptionsFor('Clean') -join ','), 'Preview,NoRestore,NoEscalate')
+        [SelfTest]::Lacks('Remove Office has no Excel file', ([LaunchOptions]::OptionsFor('Clean') -join ','), 'Template')
+        [SelfTest]::Has('Install Office takes the Excel file', ([LaunchOptions]::OptionsFor('Install') -join ','), 'Template')
+        [SelfTest]::Lacks('...but not the restore point (nothing is removed)', ([LaunchOptions]::OptionsFor('Install') -join ','), 'NoRestore')
+        [SelfTest]::Eq('Fix Office for me has all but the deeper checks', [LaunchOptions]::OptionsFor('Auto').Length, 6)
+        $d = [LaunchOptions]::new()
+        $d.Action = 'Diagnose'
+        $d.DryRun = $true
+        $d.KeepSource = $true
+        $d.Deep = $true
+        $d.NoEscalate = $true
+        $d.TemplatePath = 'Z:\gone.xlsx'
+        $d.DropUnused()
+        [SelfTest]::Check('boxes ticked under another action do not count for the check', ((-not $d.DryRun) -and (-not $d.KeepSource) -and (-not $d.NoEscalate) -and $d.TemplatePath.Length -eq 0), '')
+        [SelfTest]::Check('...the deeper checks still do', $d.Deep, '')
+        [SelfTest]::Eq('...so a hidden Excel file cannot block the start', $d.Problems().Length, 0)
+        $r = [LaunchOptions]::new()
+        $r.Action = 'Clean'
+        $r.Deep = $true
+        $r.DropUnused()
+        $rm = ' ' + (($r.ToArgs('x.ps1', '', '', '', 0)) -join ' ') + ' '
+        [SelfTest]::Has('Remove Office clears stubborn leftovers by hand', $rm, ' -Aggressive ')
+        [SelfTest]::Lacks('...and the deeper checks are not passed on', $rm, '-Deep')
+        [SelfTest]::Has('...the summary says leftovers go too', $r.Summary(), 'its leftovers')
+        $r.NoEscalate = $true
+        $rm = ' ' + (($r.ToArgs('x.ps1', '', '', '', 0)) -join ' ') + ' '
+        [SelfTest]::Lacks('...unless "official removal only" is ticked', $rm, '-Aggressive')
+        [SelfTest]::Has('...which is passed on', $rm, ' -NoEscalate ')
+        [SelfTest]::Has('...and the summary says so', $r.Summary(), 'own tools only')
     }
 
     # the "can fix" list, repair runs and what comes next

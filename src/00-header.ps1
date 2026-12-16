@@ -63,8 +63,8 @@
     Show what would be changed without changing anything (no downloads, no deletions, no installs).
 
 .PARAMETER Deep
-    Diagnose: widen the event-log window to 90 days, add a short disk write-speed test and the slow
-    System File Checker pass.
+    Diagnose: widen the event-log window to 90 days and add the slow System File Checker pass
+    (sfc /verifyonly, often 10 minutes or more).
 
 .PARAMETER Yes
     Answer "yes" to the confirmation prompts (unattended runs).

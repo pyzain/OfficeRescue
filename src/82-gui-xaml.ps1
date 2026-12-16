@@ -45,7 +45,8 @@ class GuiXaml {
             'ActAuto', 'ActDiagnose', 'ActClean', 'ActInstall', 'ActVerify',
             'InstallCard', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
             'AddVisio', 'AddProject', 'LangBox', 'ArchBox',
-            'MoreOptions', 'OptPreview', 'OptKeep', 'OptDeep', 'OptNoRestore', 'OptNoEscalate', 'OptSilent', 'TemplateBox', 'TemplateBrowse',
+            'OptionsCard', 'MoreOptions', 'OptPreview', 'OptKeep', 'OptDeep', 'OptNoRestore', 'OptNoEscalate', 'OptSilent',
+            'TemplatePanel', 'TemplateBox', 'TemplateBrowse',
             'HomeSummary', 'HomeStatus', 'ToolsBtn', 'DemoBtn', 'StartBtn',
             'RunPage', 'RightScroll', 'Banner', 'BannerTitle', 'BannerSub', 'LiveHead', 'LiveDetail', 'BeatLine',
             'StepsPanel', 'PlanCard', 'PlanText',
@@ -325,24 +326,26 @@ class GuiXaml {
               </StackPanel>
             </Border>
 
-            <Border Style="{StaticResource Card}">
+            <Border x:Name="OptionsCard" Style="{StaticResource Card}">
               <Expander x:Name="MoreOptions" Header="More options" FontWeight="SemiBold" IsExpanded="False">
                 <StackPanel Margin="0,10,0,0" TextElement.FontWeight="Normal">
                   <CheckBox x:Name="OptPreview" Content="Preview only: show what would happen, change nothing" Margin="0,0,0,6"/>
                   <CheckBox x:Name="OptKeep" Content="Keep the downloaded Office files (to install on a second PC)" Margin="0,0,0,6"/>
-                  <CheckBox x:Name="OptDeep" Content="Deeper checks (slower: 90 days of events, a disk speed test)" Margin="0,0,0,6"/>
-                  <CheckBox x:Name="OptNoRestore" Content="Do not create a Windows restore point first" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="OptDeep" Content="Deeper checks (slower: 90 days of events and a check of every Windows system file, often 10 minutes or more)" Margin="0,0,0,6"/>
+                  <CheckBox x:Name="OptNoRestore" Content="Do not create a Windows restore point before Office is removed" Margin="0,0,0,6"/>
                   <CheckBox x:Name="OptNoEscalate" Content="Do not remove stubborn leftovers by hand (official removal only)" Margin="0,0,0,6"/>
-                  <CheckBox x:Name="OptSilent" Content="Hide Microsoft's own setup window while installing" Margin="0,0,0,10"/>
-                  <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue picks a version that supports its formulas" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="*"/>
-                      <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="TemplateBox" Padding="6,5" VerticalContentAlignment="Center"/>
-                    <Button x:Name="TemplateBrowse" Grid.Column="1" Content="Browse" Style="{StaticResource BtnGhost}" Padding="14,5"/>
-                  </Grid>
+                  <CheckBox x:Name="OptSilent" Content="Hide Microsoft's own setup window while installing" Margin="0,0,0,6"/>
+                  <StackPanel x:Name="TemplatePanel" Margin="0,4,0,0">
+                    <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue picks a version that supports its formulas" Style="{StaticResource Small}" Margin="0,0,0,3" TextWrapping="Wrap"/>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <TextBox x:Name="TemplateBox" Padding="6,5" VerticalContentAlignment="Center"/>
+                      <Button x:Name="TemplateBrowse" Grid.Column="1" Content="Browse" Style="{StaticResource BtnGhost}" Padding="14,5"/>
+                    </Grid>
+                  </StackPanel>
                 </StackPanel>
               </Expander>
             </Border>

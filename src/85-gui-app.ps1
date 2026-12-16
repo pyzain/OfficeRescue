@@ -260,6 +260,21 @@ class GuiCheck {
             $this.Expect($view.N['ProductBox'].Items.Count -gt [Catalog]::All().Length, 'the product list is filled', 'too few items')
             $this.Picture($view, 'home')
 
+            # "More options" shows only what applies to the chosen action
+            $view.N['ActDiagnose'].IsChecked = $true
+            $view.SyncHome()
+            $onlyDeep = ($view.N['OptDeep'].Visibility -eq 'Visible') -and ($view.N['OptPreview'].Visibility -ne 'Visible') -and ($view.N['TemplatePanel'].Visibility -ne 'Visible')
+            $this.Expect($onlyDeep, 'the check shows only "Deeper checks" under More options', 'other options are visible')
+            $view.N['ActVerify'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect($view.N['OptionsCard'].Visibility -ne 'Visible', '"Check and repair my Office" has no More options', 'the card is visible')
+            $view.N['ActClean'].IsChecked = $true
+            $view.SyncHome()
+            $cleanOpts = ($view.N['OptNoEscalate'].Visibility -eq 'Visible') -and ($view.N['OptNoRestore'].Visibility -eq 'Visible') -and ($view.N['OptKeep'].Visibility -ne 'Visible') -and ($view.N['TemplatePanel'].Visibility -ne 'Visible')
+            $this.Expect($cleanOpts, 'Remove Office shows only its own options', 'wrong options are visible')
+            $view.N['ActDiagnose'].IsChecked = $true
+            $view.SyncHome()
+
             $ico = [ShortcutMaker]::EnsureIcon()
             $this.Expect(($ico.Length -gt 0 -and [System.IO.File]::Exists($ico)), 'the shortcut icon can be written', [ShortcutMaker]::LastError)
 
