@@ -354,6 +354,34 @@ class GuiSelfTest {
         [SelfTest]::Lacks('...unless "official removal only" is ticked', $rm, '-Aggressive')
         [SelfTest]::Has('...which is passed on', $rm, ' -NoEscalate ')
         [SelfTest]::Has('...and the summary says so', $r.Summary(), 'own tools only')
+
+        # what each action means for the Office on this PC
+        $n = [LaunchOptions]::new()
+        $n.OfficeHere = $false
+        [SelfTest]::Has('Fix Office for me on a PC without Office simply installs it', $n.OfficeNote(), 'simply installs it')
+        [SelfTest]::Check('...which is plain information, not a caution', (-not $n.OfficeCaution()), '')
+        [SelfTest]::Has('...and the question does not promise to remove an Office', $n.Confirmation(), 'Clear what is left of an old Office')
+        [SelfTest]::Lacks('...that is not there', $n.Confirmation(), 'Remove the Microsoft Office that is on this PC')
+        $n.Action = 'Verify'
+        [SelfTest]::Check('checking an Office that is not there cannot start', (-not $n.Possible()), '')
+        [SelfTest]::Has('...and the note points to step 2', $n.OfficeNote(), 'Step 2: Fix Office for me')
+        $n.Action = 'Clean'
+        [SelfTest]::Has('Remove Office without an installed Office still clears leftovers', $n.OfficeNote(), 'clears what is left')
+        [SelfTest]::Check('...and can start', $n.Possible(), '')
+        $n.OfficeHere = $true
+        $n.Action = 'Auto'
+        [SelfTest]::Has('Fix Office for me with Office installed says it reinstalls it', $n.OfficeNote(), 'removes it and installs it again')
+        [SelfTest]::Check('...as a caution', $n.OfficeCaution(), '')
+        $n.Action = 'Install'
+        [SelfTest]::Has('Install Office next to an installed Office adds the apps', $n.OfficeNote(), 'adds the apps you choose')
+        $n.Action = 'Diagnose'
+        [SelfTest]::Eq('the check needs no note', $n.OfficeNote(), '')
+        $n.Action = 'Verify'
+        [SelfTest]::Check('checking an installed Office can start', $n.Possible(), '')
+        [SelfTest]::Eq('...and needs no note', $n.OfficeNote(), '')
+        $n.Demo = 'Success'
+        $n.OfficeHere = $false
+        [SelfTest]::Check('a demo can always start', $n.Possible(), '')
     }
 
     # the "can fix" list, repair runs and what comes next
@@ -433,6 +461,19 @@ class GuiSelfTest {
         $dm.Apply([GuiSelfTest]::E('fixed', @{ id = 'WINHEALTH'; title = 'x'; state = 'fixed'; message = 'm'; restart = $true }), $t0)
         $dm.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'demo' }), $t0)
         [SelfTest]::Eq('a demo never suggests a next step', $dm.NextAction(), '')
+        $pv = [RunModel]::new()
+        $pv.Action = 'Clean'
+        $pv.Preview = $true
+        $pv.Apply([GuiSelfTest]::E('choice', @{ text = 'Restore point: one would be made before Office is removed.' }), $t0)
+        $pv.Apply([GuiSelfTest]::E('choice', @{ text = 'Restore point: one would be made before Office is removed.' }), $t0)
+        $pv.Apply([GuiSelfTest]::E('choice', @{ text = 'Leftovers: only Microsoft''s own tools would be used. Anything they leave behind would stay.' }), $t0)
+        $pv.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'Preview finished: nothing was removed.' }), $t0)
+        [SelfTest]::Eq('what the options did is kept, each line once', $pv.Choices.Count, 2)
+        [SelfTest]::Check('...and the view is told to draw it', $pv.DirtyChoices, '')
+        [SelfTest]::Eq('a preview of Remove Office offers no "Next: Install Office"', $pv.NextAction(), '')
+        [SelfTest]::Has('...and says nothing was changed', $pv.Next(), 'only a preview')
+        [SelfTest]::Has('...and how to do it for real', $pv.Next(), 'untick "Preview only"')
+        [SelfTest]::Has('the copied summary lists the options', $pv.SummaryText(), 'Your options: Leftovers')
         [SelfTest]::Has('...and says Windows is not really restarted', $dm.Next(), 'This was a demo')
 
         $a = [RunModel]::new()
@@ -632,6 +673,9 @@ class GuiSelfTest {
             [SelfTest]::Check('the view was asked to draw', ($view.Renders -gt 0), '')
             [SelfTest]::Check('a finished run is no longer running', (-not $ctl.Running()), '')
             [SelfTest]::Has('the engine''s own closing message is kept', $m.Message, 'demo')
+            [SelfTest]::Eq('what the options did arrives as two lines', $m.Choices.Count, 2)
+            [SelfTest]::Has('...the restore point', ($m.Choices -join ' '), 'Restore point: made')
+            [SelfTest]::Has('...and the leftovers', ($m.Choices -join ' '), 'Leftovers: none')
             [SelfTest]::Check('the stop flag file is cleaned up', (@(Get-ChildItem -Path $work -Filter 'cancel-*.flag' -ErrorAction SilentlyContinue).Count -eq 0), '')
             $again = $ctl.Launch($o, [datetime]::Now)
             [SelfTest]::Check('a second run can start after the first', $again, '')
@@ -786,6 +830,30 @@ class GuiSelfTest {
             [SelfTest]::Eq('the answer arrives as one finding', $f.Count, 1)
             [SelfTest]::Check('...which names the edition', ($f.Count -eq 1 -and $f[0].Title -like '*Excel 2021*'), $(if ($f.Count -eq 1) { $f[0].Title } else { 'no finding' }))
             [SelfTest]::Check('...and lists the functions that need it', ($f.Count -eq 1 -and $f[0].Detail -like '*XLOOKUP*'), '')
+
+            # "Install Office" with an Excel file that needs a newer Office than the chosen one: the preview
+            # stops before any change and says why, like a real run would
+            if ([EnvUtil]::OnWindows()) {
+                $p = [LaunchOptions]::new()
+                $p.Action = 'Install'
+                $p.Product = '2019-HomeBusiness'
+                $p.TemplatePath = $book
+                $p.DryRun = $true
+                [SelfTest]::Check('a preview install starts', $ctl.Launch($p, [datetime]::Now), '')
+                [void][GuiSelfTest]::Drive($ctl, 90)
+                $pm = $ctl.Model
+                [SelfTest]::Check('...it is marked as a preview', ($pm.Preview -and $pm.Title -like 'Preview:*'), $pm.Title)
+                [SelfTest]::Eq('...it stops: Office 2019 is too old for the file', $pm.Outcome, 'failed')
+                [SelfTest]::Check('...with a finding that stops the install (so "Try anyway" is offered)', $pm.HasBlockingFinding(), '')
+                $said = $pm.Choices -join ' '
+                [SelfTest]::Has('...the options say the preview changes nothing', $said, 'Preview only')
+                [SelfTest]::Has('...and what the Excel file needs', $said, 'sample.xlsx: it needs Excel 2021 or newer')
+                [SelfTest]::Has('...and that nothing was changed', $said, 'Nothing was changed')
+                [SelfTest]::Has('...the advice names a newer product', $pm.Message, 'Choose a newer product')
+                [SelfTest]::Has('...and the hint says a real run would stop too', $pm.Next(), 'a real run would stop here too')
+                [SelfTest]::Eq('...no next step is offered after a preview', $pm.NextAction(), '')
+            }
+            else { [Ui]::Info('(the install preview with an Excel file runs on Windows only)') }
             $ctl.Dispose()
         }
         finally {

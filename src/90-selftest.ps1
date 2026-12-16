@@ -841,6 +841,7 @@ class SelfTest {
         [SelfTest]::Has('fixable problems are counted in the advice', $d.Recommend([object[]]@(), 2), 'OfficeRescue can fix 2 problem(s)')
         [SelfTest]::Eq('headline: healthy and nothing to do', [App]::CheckHeadline($c2, 'healthy', 0), 'Office is installed and looks healthy. Nothing needs fixing.')
         [SelfTest]::Has('headline: healthy, with fixes', [App]::CheckHeadline($c2, 'healthy', 1), 'can fix 1 problem')
+        [SelfTest]::Eq('headline: healthy, with optional fixes only', [App]::CheckHeadline($c2, 'healthy', 0, 3), 'Office is installed and looks healthy. Nothing needs fixing. 3 optional fixes are listed below.')
         [SelfTest]::Has('headline: damaged Office', [App]::CheckHeadline($c2, 'broken', 0), 'Next: Fix Office for me')
         [void]$c2.Report.Add('PEND.REBOOT', 'Pending', [Severity]::Fail, 'restart pending', '', '', $true)
         [SelfTest]::Has('headline: a blocker comes first', [App]::CheckHeadline($c2, 'healthy', 0), '1 problem(s) would stop an Office install')

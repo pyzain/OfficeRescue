@@ -357,6 +357,8 @@ class Ui {
     static [void] Warn([string]$t) { [EventBus]::Log('warn', $t); [Ui]::Line('  [warn] ' + $t, 'Yellow') }
     static [void] Fail([string]$t) { [EventBus]::Log('fail', $t); [Ui]::Line('  [FAIL] ' + $t, 'Red') }
     static [void] Step([string]$t) { [EventBus]::Log('step', $t); [Ui]::Line('>> ' + $t, 'Cyan') }
+    # What one of the person's options did in this run: the window lists these under "Your options".
+    static [void] Choice([string]$t) { [EventBus]::Emit('choice', @{ text = $t }); [EventBus]::Log('info', $t); [Ui]::Line('  [opt ] ' + $t, 'Cyan') }
 
     static [int] Width() {
         $w = 110
@@ -2977,18 +2979,36 @@ class OfficeState {
         finally { $prodRoot.Dispose() }
     }
 
-    hidden [void] ReadFiles() {
-        $pf = [EnvUtil]::Get('ProgramFiles')
-        $pf86 = [EnvUtil]::Get('ProgramFiles(x86)')
-        $pd = [EnvUtil]::Get('ProgramData')
-        $cf = [EnvUtil]::Get('CommonProgramFiles')
+    # The folders Office apps live in: Click-to-Run and Windows Installer Office, 64 and 32-bit.
+    static [string[]] AppRoots() {
         $roots = [System.Collections.Generic.List[string]]::new()
-        foreach ($base in @($pf, $pf86)) {
+        foreach ($base in @([EnvUtil]::Get('ProgramFiles'), [EnvUtil]::Get('ProgramFiles(x86)'))) {
             if (-not $base) { continue }
             foreach ($rel in @('Microsoft Office\root\Office16', 'Microsoft Office\Office16', 'Microsoft Office\Office15', 'Microsoft Office\Office14')) {
                 $roots.Add([System.IO.Path]::Combine($base, $rel))
             }
         }
+        return $roots.ToArray()
+    }
+
+    # The Office apps on the disk, by program file (WINWORD.EXE ...): a quick look for the start page.
+    static [string[]] AppsOnDisk() {
+        $found = [System.Collections.Generic.List[string]]::new()
+        $roots = [OfficeState]::AppRoots()
+        foreach ($exe in [AppCatalog]::Executables()) {
+            foreach ($r in $roots) {
+                if ([System.IO.File]::Exists([System.IO.Path]::Combine($r, $exe))) { $found.Add($exe); break }
+            }
+        }
+        return $found.ToArray()
+    }
+
+    hidden [void] ReadFiles() {
+        $pf = [EnvUtil]::Get('ProgramFiles')
+        $pf86 = [EnvUtil]::Get('ProgramFiles(x86)')
+        $pd = [EnvUtil]::Get('ProgramData')
+        $cf = [EnvUtil]::Get('CommonProgramFiles')
+        $roots = [OfficeState]::AppRoots()
         foreach ($exe in [AppCatalog]::Executables()) {
             foreach ($r in $roots) {
                 $path = [System.IO.Path]::Combine($r, $exe)
@@ -4752,13 +4772,17 @@ class Diagnoser {
     [string] OfficeHealth() { return [Diagnoser]::Health($this.State, $this.Ctx.Report) }
 
     # One plain sentence telling the person what to do next. $fixable: how many repairs OfficeRescue offers.
-    [string] Recommend([object[]]$hyps, [int]$fixable) {
+    [string] Recommend([object[]]$hyps, [int]$fixable) { return $this.Recommend($hyps, $fixable, 0) }
+
+    # $fixable: repairs ticked because a problem asks for them; $optional: the unticked, optional ones.
+    [string] Recommend([object[]]$hyps, [int]$fixable, [int]$optional) {
         $hw = 0
         foreach ($h in $hyps) { if ($h.Id -eq 'H-HARDWARE') { $hw = [int]$h.Score } }
         $tail = ''
         if ($hw -ge 40) { $tail = ' Disk or hardware warnings are present: back up important files before doing anything heavy.' }
         $offer = ''
         if ($fixable -gt 0) { $offer = ' OfficeRescue can fix ' + [string]$fixable + ' problem(s) for you: see "What OfficeRescue can fix" (in the window: tick them and press "Fix the ticked problems").' }
+        elseif ($optional -gt 0) { $offer = ' Nothing needs fixing, but "What OfficeRescue can fix" lists ' + [string]$optional + ' optional fix(es), such as freeing disk space.' }
         $blockers = $this.Ctx.Report.Blockers()
         if ($blockers.Count -gt 0) {
             return ('Fix the ' + [string]$blockers.Count + ' problem(s) marked [blocks install] first, then check this PC again. Installing now would most likely fail the same way.' + $offer + $tail)
@@ -5914,11 +5938,18 @@ class Cleaner {
     [Ctx] $Ctx
     [OfficeState] $State
     [OdtManager] $Odt
+    # false while clearing a failed install attempt: that reset is not what the person asked for
+    [bool] $Reporting = $true
 
     Cleaner([Ctx]$ctx, [OfficeState]$state, [OdtManager]$odt) {
         $this.Ctx = $ctx
         $this.State = $state
         $this.Odt = $odt
+    }
+
+    # What an option did, for the "Your options" list; only for the removal the person started.
+    hidden [void] Tell([string]$text) {
+        if ($this.Reporting) { [Ui]::Choice($text) } else { $this.Ctx.Log.Info($text) }
     }
 
     hidden [bool] Traces() {
@@ -5945,15 +5976,29 @@ class Cleaner {
 
     hidden [void] RestorePoint() {
         $c = $this.Ctx
-        if ($c.DryRun -or $c.NoRestorePoint) { return }
+        if ($c.DryRun) {
+            if ($c.NoRestorePoint) { $this.Tell('Restore point: none would be made, as you chose.') }
+            else { $this.Tell('Restore point: one would be made before Office is removed.') }
+            return
+        }
+        if ($c.NoRestorePoint) { $this.Tell('Restore point: none was made, as you chose.'); return }
         try {
             [Ui]::Step('Creating a System Restore point (skipped by Windows if one was made in the last 24 hours)')
-            Checkpoint-Computer -Description 'OfficeRescue: before Office removal' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
-            $c.Log.Info('restore point created')
+            # Windows skips a second restore point within 24 hours with a warning, not an error
+            $warned = @(Checkpoint-Computer -Description 'OfficeRescue: before Office removal' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+            if ($warned.Count -gt 0) {
+                $c.Log.Warn('restore point skipped by Windows: ' + [string]$warned[0].Message)
+                $this.Tell('Restore point: Windows made none, because it already made one in the last 24 hours. The removal went on.')
+            }
+            else {
+                $c.Log.Info('restore point created')
+                $this.Tell('Restore point: made before Office was removed ("OfficeRescue: before Office removal").')
+            }
         }
         catch {
             $c.Log.Warn('restore point not created: ' + $_.Exception.Message)
             [Ui]::Info('No restore point (System Protection may be off, or one already exists). Continuing.')
+            $this.Tell('Restore point: Windows could not make one (System Protection is probably off). The removal went on.')
         }
     }
 
@@ -6033,6 +6078,7 @@ class Cleaner {
     # $ask = $false skips the explanation and the confirmation (used for the automatic reset between install attempts).
     [CleanResult] Run([bool]$ask) {
         $c = $this.Ctx
+        $this.Reporting = $ask
         $s = $this.State
         $res = [CleanResult]::new()
         $acts = [System.Collections.Generic.List[string]]::new()
@@ -6058,7 +6104,7 @@ class Cleaner {
         }
         # so that "Choose for me" can install the same product again, also after a restart
         if (-not $c.DryRun) { [OwnedOffice]::Remember($c.WorkDir, $s.C2RProducts) }
-        $this.RestorePoint()
+        if ($ask) { $this.RestorePoint() }
         if (-not $c.DryRun) { [ProcUtil]::Kill([ProcUtil]::AppNames()); Start-Sleep -Seconds 2 }
 
         # step 1: Office Deployment Tool "Remove All"
@@ -6109,26 +6155,38 @@ class Cleaner {
             if ($still) { [Ui]::Warn('The official tools left traces behind, so the documented manual removal runs next.') }
             [EventBus]::Phase('clean', 'note', 'Step 3 of 3: removing what is left by hand')
             $this.Manual($acts)
-            if (-not $c.DryRun) { $still = $this.Traces() }
+            if ($c.DryRun) { $this.Tell('Leftovers: anything Microsoft''s tools leave behind would be removed by hand (copies of the registry keys are saved first).') }
+            else {
+                $still = $this.Traces()
+                if ($still) { $this.Tell('Leftovers: Microsoft''s tools left some behind. OfficeRescue removed what it could by hand, but some remain (listed in the details).') }
+                else { $this.Tell('Leftovers: Microsoft''s tools left some behind, so OfficeRescue removed them by hand. Copies of the registry keys were saved first.') }
+            }
         }
         elseif ($still -and -not $c.DryRun) {
-            [Ui]::Warn('Some Office traces remain. Restart the PC and run -Mode Clean again, or add -Aggressive for the manual removal (step 3).')
+            $tip = 'Restart the PC and run -Mode Clean again, or add -Aggressive for the manual removal (step 3).'
+            if ([EventBus]::Enabled) { $tip = 'Restart Windows and run it again, or untick "Do not remove stubborn leftovers by hand" so that OfficeRescue removes them.' }
+            [Ui]::Warn('Some Office traces remain. ' + $tip)
+            $this.Tell('Leftovers: Microsoft''s tools left some behind. They were not removed by hand (Microsoft''s own tools only).')
         }
+        elseif ($c.DryRun) { $this.Tell('Leftovers: only Microsoft''s own tools would be used. Anything they leave behind would stay.') }
+        elseif (-not $c.Cancelled()) { $this.Tell('Leftovers: none. Microsoft''s own tools removed everything.') }
 
         $res.Actions = $acts.ToArray()
-        if (-not $c.DryRun) {
-            $s.Refresh()
-            $res.Clean = (-not $s.HasOffice())
-            $res.Remaining = $s.Describe()
-            $res.NeedsReboot = $this.RebootPending()
-            if ($res.Clean) { [Ui]::Ok('Clean slate: no Office traces left.') }
-            else {
-                [Ui]::Warn('Still present:')
-                foreach ($l in $res.Remaining) { [Ui]::Info($l) }
-            }
-            if ($res.NeedsReboot) { [Ui]::Warn('A restart is pending. Restart Windows before installing.') }
+        if ($c.DryRun) {
+            $res.Clean = $true
+            [EventBus]::Phase('clean', 'skip', 'Preview: nothing was removed')
+            return $res
         }
-        else { $res.Clean = $true }
+        $s.Refresh()
+        $res.Clean = (-not $s.HasOffice())
+        $res.Remaining = $s.Describe()
+        $res.NeedsReboot = $this.RebootPending()
+        if ($res.Clean) { [Ui]::Ok('Clean slate: no Office traces left.') }
+        else {
+            [Ui]::Warn('Still present:')
+            foreach ($l in $res.Remaining) { [Ui]::Info($l) }
+        }
+        if ($res.NeedsReboot) { [Ui]::Warn('A restart is pending. Restart Windows before installing.') }
         $note = 'Done'
         if (-not $res.Clean) { $note = 'Some traces remain' }
         $st = 'ok'
@@ -6365,12 +6423,17 @@ class Installer {
         $xml = $plan.BuildInstallXml()
         $cfg = $this.Odt.WriteConfig('install.xml', $xml)
         $c.Log.Info('install configuration:' + [Environment]::NewLine + $xml)
+        if ($c.Silent) {
+            if ($c.DryRun) { [Ui]::Choice('Microsoft''s setup window: it would be hidden, as you chose.') }
+            else { [Ui]::Choice('Microsoft''s setup window: hidden, as you chose. OfficeRescue shows the progress instead.') }
+        }
         if ($c.DryRun) {
             [Ui]::Info('[dry-run] configuration that would be used:')
             foreach ($line in $xml.Split([char]10)) { [Ui]::Info($line.TrimEnd()) }
             [Ui]::Info('[dry-run] would run: setup.exe /download install.xml, then setup.exe /configure install.xml')
-            [EventBus]::Phase('download', 'skip', 'Dry run')
-            [EventBus]::Phase('install', 'skip', 'Dry run')
+            if ($c.KeepSource) { [Ui]::Choice('Downloaded Office files: they would be kept after the install, in ' + $plan.SourcePath + ', as you chose.') }
+            [EventBus]::Phase('download', 'skip', 'Preview: nothing was downloaded')
+            [EventBus]::Phase('install', 'skip', 'Preview: nothing was installed')
             $r.Ok = $true
             $r.Message = 'dry run only, nothing was installed'
             return $r
@@ -6453,8 +6516,12 @@ class Installer {
     # Removes the multi-gigabyte download once the install is verified.
     [void] Cleanup() {
         $c = $this.Ctx
-        if ($c.DryRun -or $c.KeepSource) { return }
+        if ($c.DryRun) { return }
         $src = [EnvUtil]::Join($c.WorkDir, 'Source')
+        if ($c.KeepSource) {
+            if ([System.IO.Directory]::Exists($src)) { [Ui]::Choice('Downloaded Office files: kept in ' + $src + ', as you chose.') }
+            return
+        }
         if ([System.IO.Directory]::Exists($src)) {
             if ([FsClean]::DeleteDir($src, $c)) { [Ui]::Info('Removed the downloaded installation files.') }
         }
@@ -7867,11 +7934,13 @@ class DemoEngine {
     hidden [void] Clean() {
         [EventBus]::Phase('preflight', 'ok', 'Nothing in the way')
         [EventBus]::Phase('clean', 'start', 'Step 1 of 3: official removal (Office Deployment Tool)')
+        [Ui]::Choice('Restore point: made before Office was removed ("OfficeRescue: before Office removal").')
         [Ui]::Step('Step 1 of 3: official removal with the Office Deployment Tool')
         $this.Section('Office removal (ODT)')
         for ($i = 0; $i -lt 8; $i++) { $this.Tick('files are being written', 400000, 800000, 5) }
         [Ui]::Ok('Office Deployment Tool finished the removal.')
         [Ui]::Ok('Clean slate: no Office traces left.')
+        [Ui]::Choice('Leftovers: none. Microsoft''s own tools removed everything.')
         [EventBus]::Phase('clean', 'ok', 'Done')
     }
 
@@ -8413,6 +8482,11 @@ class RunModel {
     [string] $Title = ''
     [string] $Action = ''
     [bool] $Demo = $false
+    # "Preview only": the engine looked at this PC but changed nothing
+    [bool] $Preview = $false
+    # what the person's options did in this run ("choice" events), in the order they came
+    [System.Collections.Generic.List[string]] $Choices
+    [bool] $DirtyChoices = $false
     [bool] $Elevated = $false
     [bool] $Finished = $false
     [bool] $Ok = $false
@@ -8492,6 +8566,7 @@ class RunModel {
         $this.Log = [System.Collections.Generic.List[LogRow]]::new()
         $this.Offers = [System.Collections.Generic.List[OfferRow]]::new()
         $this.Fixes = [System.Collections.Generic.List[FixRow]]::new()
+        $this.Choices = [System.Collections.Generic.List[string]]::new()
     }
 
     hidden [void] Touch() { $this.Version = $this.Version + 1 }
@@ -8748,6 +8823,10 @@ class RunModel {
             'finding' { $this.OnFinding($e) }
             'offer' { $this.OnOffer($e) }
             'fixed' { $this.OnFixed($e) }
+            'choice' {
+                $t = [EventData]::Text($e, 'text')
+                if ($t.Length -gt 0 -and -not $this.Choices.Contains($t)) { $this.Choices.Add($t); $this.DirtyChoices = $true }
+            }
             'health' {
                 $this.OfficeHealth = [EventData]::Text($e, 'office')
                 $this.DirtyOffers = $true
@@ -8975,7 +9054,7 @@ class RunModel {
 
     # The action the person should take after this run: 'Auto' (Fix Office for me), 'Install', or ''.
     [string] NextAction() {
-        if (-not $this.Finished -or $this.Demo) { return '' }
+        if (-not $this.Finished -or $this.Demo -or $this.Preview) { return '' }
         if ($this.Outcome -eq 'cancelled' -or $this.Outcome -eq 'crashed') { return '' }
         if ($this.Action -eq 'Clean' -and (@('ok', 'restart') -contains $this.Outcome)) { return 'Install' }
         if ($this.Action -eq 'Auto' -and $this.Outcome -eq 'restart') {
@@ -8999,6 +9078,11 @@ class RunModel {
         }
         $tick = 'Tick what you want fixed above and press "Fix the ticked problems". Nothing changes until you do.'
         if ($this.Demo -and $this.NeedsRestart() -and $this.Fixes.Count -gt 0) { return 'In a real run, Windows would now restart to finish the repairs. This was a demo: nothing on this PC was changed.' }
+        if ($this.Preview -and @('ok', 'failed') -contains $this.Outcome) {
+            $real = 'This was only a preview: nothing on this PC was changed. To do it for real, untick "Preview only" under More options and press the button again.'
+            if ($this.Outcome -eq 'failed') { $real = 'This was only a preview, and a real run would stop here too. Nothing on this PC was changed.' }
+            return $real
+        }
         $next = $this.NextAction()
         if ($this.Action -eq 'Repair') {
             if ($this.Outcome -eq 'restart' -or ($this.Outcome -eq 'ok' -and $this.NeedsRestart())) {
@@ -9046,6 +9130,7 @@ class RunModel {
         foreach ($f in $this.Findings) { $lines.Add('[' + $f.Severity + '] ' + $f.Title) }
         foreach ($x in $this.Fixes) { $lines.Add('[' + $x.Label() + '] ' + $x.Title + ': ' + $x.Message) }
         foreach ($o in $this.Offers) { $lines.Add('Can fix: ' + $o.Title) }
+        foreach ($c in $this.Choices) { $lines.Add('Your options: ' + $c) }
         if ($this.ReportTxt.Length -gt 0) { $lines.Add('Report: ' + $this.ReportTxt) }
         return ($lines.ToArray() -join [Environment]::NewLine)
     }
@@ -9074,6 +9159,8 @@ class LaunchOptions {
     [string] $AutoProduct = 'M365-Home'
     [string] $AutoSource = ''
     [string[]] $Installed = @()
+    # whether Office is on this PC (the window looks before each choice; assumed when unknown)
+    [bool] $OfficeHere = $true
     [string[]] $OpenApps = @()
 
     [string] Headline() {
@@ -9095,6 +9182,34 @@ class LaunchOptions {
         if ($this.IsDemo() -or $this.DryRun) { return $false }
         return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action)
     }
+
+    # One plain line on what the chosen action means for the Office on this PC ('' when there is nothing to say).
+    [string] OfficeNote() {
+        if ($this.IsDemo()) { return '' }
+        switch ($this.Action) {
+            'Auto' {
+                if ($this.OfficeHere) { return 'Office is installed on this PC. Fix Office for me removes it and installs it again, so use it when Office is broken.' }
+                return 'No Office was found on this PC, so Fix Office for me simply installs it.'
+            }
+            'Install' {
+                if ($this.OfficeHere) { return 'Office is already installed on this PC. Install Office adds the apps you choose. If Office is broken, choose Step 2: Fix Office for me instead.' }
+            }
+            'Verify' {
+                if (-not $this.OfficeHere) { return 'No Office was found on this PC, so there is nothing to check. Choose Step 2: Fix Office for me to install it.' }
+            }
+            'Clean' {
+                if (-not $this.OfficeHere) { return 'No installed Office was found. Remove Office still clears what is left of an old Office, if anything is.' }
+            }
+        }
+        return ''
+    }
+
+    # Whether the action can do anything on this PC: checking an Office that is not there cannot.
+    [bool] Possible() { return -not ($this.Action -eq 'Verify' -and -not $this.OfficeHere -and -not $this.IsDemo()) }
+
+    # Whether that line deserves a second look (an installed Office would be replaced or added to, or
+    # nothing can be done) rather than being plain information.
+    [bool] OfficeCaution() { return ((@('Auto', 'Install') -contains $this.Action) -and $this.OfficeHere) -or (-not $this.Possible()) }
 
     # The "More options" that do something for an action. The window shows only these.
     #   Preview: -DryRun                 Keep: -KeepSource (the download is removed after the install)
@@ -9231,7 +9346,9 @@ class LaunchOptions {
         $n = 1
         if ($this.Action -eq 'Auto') { $lines.Add('  ' + [string]$n + '. Check this PC, and fix small problems that would stop an install (switched-off services, the clock, network settings)'); $n++ }
         if ($this.Action -eq 'Auto' -or $this.Action -eq 'Clean') {
-            $lines.Add('  ' + [string]$n + '. Remove the Microsoft Office that is on this PC (your documents are not touched)'); $n++
+            if ($this.OfficeHere) { $lines.Add('  ' + [string]$n + '. Remove the Microsoft Office that is on this PC (your documents are not touched)') }
+            else { $lines.Add('  ' + [string]$n + '. Clear what is left of an old Office, if anything is (no installed Office was found)') }
+            $n++
         }
         if ($this.Action -eq 'Auto' -or $this.Action -eq 'Install') {
             $lines.Add('  ' + [string]$n + '. Download and install ' + $this.ProductLabel() + ': ' + $this.AppsLabel()); $n++
@@ -9548,6 +9665,8 @@ class GuiController {
         $m.Title = $o.Headline()
         $m.Action = $o.Action
         $m.Demo = $o.IsDemo()
+        $m.Preview = ($o.DryRun -and -not $o.IsDemo())
+        if ($m.Preview) { $m.Title = 'Preview: ' + $m.Title }
         $m.Elevated = $this.Ctx.IsAdmin
         $m.StartedAt = $now
         $m.LastEventAt = $now
@@ -9817,13 +9936,13 @@ class GuiXaml {
             'Logo', 'Tagline', 'AdminBadge', 'AdminText', 'VersionText',
             'HomePage', 'AdminWarn', 'AdminWarnText', 'ElevateBtn', 'ResumeBar', 'ResumeText', 'ResumeBtn', 'ResumeHide',
             'ActAuto', 'ActDiagnose', 'ActClean', 'ActInstall', 'ActVerify',
-            'InstallCard', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
-            'AddVisio', 'AddProject', 'LangBox', 'ArchBox',
+            'InstallCard', 'InstallHead', 'ProductRow', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
+            'ExtrasRow', 'AddVisio', 'AddProject', 'LangRow', 'LangBox', 'ArchBox',
             'OptionsCard', 'MoreOptions', 'OptPreview', 'OptKeep', 'OptDeep', 'OptNoRestore', 'OptNoEscalate', 'OptSilent',
             'TemplatePanel', 'TemplateBox', 'TemplateBrowse',
             'HomeSummary', 'HomeStatus', 'ToolsBtn', 'DemoBtn', 'StartBtn',
             'RunPage', 'RightScroll', 'Banner', 'BannerTitle', 'BannerSub', 'LiveHead', 'LiveDetail', 'BeatLine',
-            'StepsPanel', 'PlanCard', 'PlanText',
+            'StepsPanel', 'PlanCard', 'PlanText', 'ChoiceCard', 'ChoiceText',
             'TileElapsed', 'TileData', 'TileSpeed', 'TileSign',
             'NowText', 'NowBar', 'HintText', 'FixCard', 'FixHead', 'FixIntro', 'FixList', 'FixNote', 'FixBtn',
             'CausesPanel', 'FindingsPanel', 'LogExpander', 'LogBox',
@@ -10059,10 +10178,12 @@ class GuiXaml {
           <StackPanel Grid.Column="2">
             <Border x:Name="InstallCard" Style="{StaticResource Card}" Margin="0,0,0,12">
               <StackPanel>
-                <TextBlock Text="What to install" Style="{StaticResource H2}"/>
-                <TextBlock Text="Product" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                <ComboBox x:Name="ProductBox" Padding="8,6"/>
-                <TextBlock x:Name="ProductNote" Style="{StaticResource Small}" Margin="0,3,0,12"/>
+                <TextBlock x:Name="InstallHead" Text="What to install" Style="{StaticResource H2}"/>
+                <StackPanel x:Name="ProductRow">
+                  <TextBlock Text="Product" Style="{StaticResource Small}" Margin="0,0,0,3"/>
+                  <ComboBox x:Name="ProductBox" Padding="8,6"/>
+                  <TextBlock x:Name="ProductNote" Style="{StaticResource Small}" Margin="0,3,0,12"/>
+                </StackPanel>
                 <Grid Margin="0,0,0,4">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -10076,27 +10197,31 @@ class GuiXaml {
                   </StackPanel>
                 </Grid>
                 <WrapPanel x:Name="AppsPanel"/>
-                <TextBlock Text="Extra products (they need their own licence)" Style="{StaticResource Small}" Margin="0,10,0,3"/>
-                <WrapPanel>
-                  <CheckBox x:Name="AddVisio" Content="Visio" Margin="0,2,18,2"/>
-                  <CheckBox x:Name="AddProject" Content="Project" Margin="0,2,18,2"/>
-                </WrapPanel>
-                <Grid Margin="0,12,0,0">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="12"/>
-                    <ColumnDefinition Width="*"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel>
-                    <TextBlock Text="Language" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                    <ComboBox x:Name="LangBox" IsEditable="True" Padding="8,6"/>
-                  </StackPanel>
-                  <StackPanel Grid.Column="2">
-                    <TextBlock Text="Version" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                    <ComboBox x:Name="ArchBox" Padding="8,6"/>
-                  </StackPanel>
-                </Grid>
-                <TextBlock Text="Most people keep Same as Windows. For another language, pick it or type its code, such as fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <StackPanel x:Name="ExtrasRow">
+                  <TextBlock Text="Extra products (they need their own licence)" Style="{StaticResource Small}" Margin="0,10,0,3"/>
+                  <WrapPanel>
+                    <CheckBox x:Name="AddVisio" Content="Visio" Margin="0,2,18,2"/>
+                    <CheckBox x:Name="AddProject" Content="Project" Margin="0,2,18,2"/>
+                  </WrapPanel>
+                </StackPanel>
+                <StackPanel x:Name="LangRow">
+                  <Grid Margin="0,12,0,0">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="12"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                      <TextBlock Text="Language" Style="{StaticResource Small}" Margin="0,0,0,3"/>
+                      <ComboBox x:Name="LangBox" IsEditable="True" Padding="8,6"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Text="Version" Style="{StaticResource Small}" Margin="0,0,0,3"/>
+                      <ComboBox x:Name="ArchBox" Padding="8,6"/>
+                    </StackPanel>
+                  </Grid>
+                  <TextBlock Text="Most people keep Same as Windows. For another language, pick it or type its code, such as fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
               </StackPanel>
             </Border>
 
@@ -10110,7 +10235,7 @@ class GuiXaml {
                   <CheckBox x:Name="OptNoEscalate" Content="Do not remove stubborn leftovers by hand (official removal only)" Margin="0,0,0,6"/>
                   <CheckBox x:Name="OptSilent" Content="Hide Microsoft's own setup window while installing" Margin="0,0,0,6"/>
                   <StackPanel x:Name="TemplatePanel" Margin="0,4,0,0">
-                    <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue picks a version that supports its formulas" Style="{StaticResource Small}" Margin="0,0,0,3" TextWrapping="Wrap"/>
+                    <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue makes sure the Office it installs can use the file's formulas, and stops before changing anything if it cannot" Style="{StaticResource Small}" Margin="0,0,0,3" TextWrapping="Wrap"/>
                     <Grid>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -10194,6 +10319,12 @@ class GuiXaml {
               <StackPanel>
                 <TextBlock Text="This run" Style="{StaticResource H2}"/>
                 <TextBlock x:Name="PlanText" Style="{StaticResource Small}"/>
+              </StackPanel>
+            </Border>
+            <Border x:Name="ChoiceCard" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,12,0,0">
+              <StackPanel>
+                <TextBlock Text="Your options" Style="{StaticResource H2}"/>
+                <TextBlock x:Name="ChoiceText" Style="{StaticResource Small}"/>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -10749,6 +10880,8 @@ class WpfView : GuiView {
     [string] $LastFault = ''
     [datetime] $LastFaultAt = [datetime]::MinValue
     [OwnedOffice] $Owned = $null
+    # whether Office is on this PC, looked at each time the start page opens
+    [bool] $OfficeHere = $true
     # the tick boxes of the "can fix" list, by repair id, and the run they were drawn for
     [hashtable] $FixBoxes
     [object] $OffersModel = $null
@@ -10842,6 +10975,13 @@ class WpfView : GuiView {
         $it.Tag = $tag
         $it.IsEnabled = $enabled
         return $it
+    }
+
+    # Office apps on the disk, or Click-to-Run products registered: either means Office is here.
+    [void] SenseOffice() {
+        $apps = @()
+        try { $apps = @([OfficeState]::AppsOnDisk()) } catch { }
+        $this.OfficeHere = ($apps.Count -gt 0) -or ($null -ne $this.Owned -and @($this.Owned.Installed).Count -gt 0)
     }
 
     hidden [void] FillChoices() {
@@ -11062,6 +11202,7 @@ class WpfView : GuiView {
         $o.NoRestorePoint = ($this.N['OptNoRestore'].IsChecked -eq $true)
         $o.NoEscalate = ($this.N['OptNoEscalate'].IsChecked -eq $true)
         $o.Silent = ($this.N['OptSilent'].IsChecked -eq $true)
+        $o.OfficeHere = $this.OfficeHere
         $o.DropUnused()
         return $o
     }
@@ -11113,8 +11254,13 @@ class WpfView : GuiView {
     [void] SyncHome() {
         if ($this.Quiet -or $null -eq $this.Win -or $this.Page -ne 'home') { return }
         $action = $this.SelectedAction()
-        $needsApps = (@('Auto', 'Install', 'Verify') -contains $action)
+        $needsApps = (@('Auto', 'Install') -contains $action) -or ($action -eq 'Verify' -and $this.OfficeHere)
         $this.Vis('InstallCard', $needsApps)
+        $full = ($action -ne 'Verify')
+        $this.Vis('ProductRow', $full)
+        $this.Vis('ExtrasRow', $full)
+        $this.Vis('LangRow', $full)
+        if ($full) { $this.SetText('InstallHead', 'What to install') } else { $this.SetText('InstallHead', 'Apps to check') }
         $prod = $this.TagOf('ProductBox', 'Auto')
         if ($prod -ne $this.LastProduct) {
             $this.LastProduct = $prod
@@ -11129,12 +11275,6 @@ class WpfView : GuiView {
         $this.Vis('OptNoEscalate', ($use -contains 'NoEscalate'))
         $this.Vis('OptSilent', ($use -contains 'Silent'))
         $this.Vis('TemplatePanel', ($use -contains 'Template'))
-        $full = ($action -ne 'Verify')
-        $this.N['ProductBox'].IsEnabled = $full
-        $this.N['LangBox'].IsEnabled = $full
-        $this.N['ArchBox'].IsEnabled = $full
-        $this.N['AddVisio'].IsEnabled = $full
-        $this.N['AddProject'].IsEnabled = $full
 
         $o = $this.ReadOptions()
         $label = $o.Headline()
@@ -11153,12 +11293,22 @@ class WpfView : GuiView {
             $status = 'Administrator rights are needed for this. Use the "Restart as administrator" button at the top.'
             $color = '#9A6700'
         }
-        elseif ($o.ChangesSystem()) {
-            $status = 'Have about 10 GB of free disk space and a working internet connection ready.'
+        else {
+            $note = $o.OfficeNote()
+            if ($note.Length -gt 0) {
+                $status = $note
+                if ($o.OfficeCaution()) { $color = '#9A6700' }
+            }
+            if ($o.ChangesSystem() -and (@('Auto', 'Install') -contains $action)) {
+                $status = ($status + ' Have about 10 GB of free disk space and a working internet connection ready.').Trim()
+            }
+            elseif ($o.ChangesSystem() -and $action -eq 'Clean') {
+                $status = ($status + ' Keep the internet connected: Microsoft''s removal tool is downloaded first.').Trim()
+            }
         }
         $this.SetText('HomeStatus', $status)
         $this.Paint('HomeStatus', $color)
-        $ready = ($problems.Length -eq 0) -and ((-not $o.ChangesSystem()) -or $this.Ctx.IsAdmin)
+        $ready = ($problems.Length -eq 0) -and ((-not $o.ChangesSystem()) -or $this.Ctx.IsAdmin) -and $o.Possible()
         $this.N['StartBtn'].IsEnabled = $ready
     }
 
@@ -11450,6 +11600,7 @@ class WpfView : GuiView {
             if ($null -ne $first) { $first.Content = [WpfView]::AutoLabel($this.Owned) }
         }
         catch { }
+        $this.SenseOffice()
         $this.UpdateTaskbar('None', 0.0)
         $this.SyncHome()
         $this.ShowResume()
@@ -11475,6 +11626,7 @@ class WpfView : GuiView {
         $this.OffersCount = -1
         $this.Vis('FixCard', $false)
         $this.Vis('PlanCard', $false)
+        $this.Vis('ChoiceCard', $false)
         $this.N['LogExpander'].IsExpanded = $false
         $this.N['CopyBtn'].Content = 'Copy summary'
         $this.N['RightScroll'].ScrollToTop()
@@ -11493,6 +11645,7 @@ class WpfView : GuiView {
         $m.DirtyOffers = $false
         $m.DirtyHeader = $false
         $this.RenderPlan($m)
+        if ($m.DirtyChoices) { $this.RenderChoices($m); $m.DirtyChoices = $false }
         $this.RenderButtons($m)
         $this.RenderLive($m, $now)
         $this.RenderNow($m, $now)
@@ -11567,12 +11720,17 @@ class WpfView : GuiView {
                 'ok' {
                     $title = 'All done'
                     if ($m.Action -eq 'Diagnose' -or $m.Action -eq 'ScanTemplate') { $title = 'Check finished' }
+                    if ($m.Preview) { $title = 'Preview finished' }
                     $sub = $m.Message
                 }
                 'restart' { $title = 'Almost done: Windows must restart'; $sub = $m.Message }
                 'cancelled' { $title = 'Stopped'; $sub = $m.Message }
                 'crashed' { $title = 'The engine stopped unexpectedly'; $sub = $m.Message }
-                default { $title = 'It did not finish'; $sub = $m.Message }
+                default {
+                    $title = 'It did not finish'
+                    if ($m.Preview) { $title = 'Preview: a real run would stop here' }
+                    $sub = $m.Message
+                }
             }
         }
         else {
@@ -11659,6 +11817,15 @@ class WpfView : GuiView {
         elseif ($live.Tone -eq 'warn') { $this.UpdateTaskbar('Paused', 1.0) }
         elseif ($value -ge 0) { $this.UpdateTaskbar('Normal', ($value / 100.0)) }
         else { $this.UpdateTaskbar('Indeterminate', 0.0) }
+    }
+
+    # What the person's options did, one line each.
+    hidden [void] RenderChoices([RunModel]$m) {
+        if ($m.Choices.Count -eq 0) { $this.Vis('ChoiceCard', $false); return }
+        $lines = [System.Collections.Generic.List[string]]::new()
+        foreach ($c in $m.Choices) { $lines.Add('- ' + $c) }
+        $this.SetText('ChoiceText', ($lines.ToArray() -join ([Environment]::NewLine + [Environment]::NewLine)))
+        $this.Vis('ChoiceCard', $true)
     }
 
     hidden [void] RenderPlan([RunModel]$m) {
@@ -12092,6 +12259,8 @@ class GuiCheck {
                 $this.Expect($m.Outcome -eq 'ok', 'outcome is "ok"', ('outcome was ' + $m.Outcome))
                 $this.Expect($view.N['BackBtn'].Visibility -eq 'Visible', 'the Back button is shown', 'not visible')
                 $this.Expect($view.N['AgainBtn'].Visibility -ne 'Visible', 'no "Try again" after success', 'it is visible')
+                $this.Expect($view.N['ChoiceCard'].Visibility -eq 'Visible', 'what the options did is shown under "Your options"', 'not visible')
+                $this.Expect(([string]$view.N['ChoiceText'].Text) -like '*Restore point*', '...including the restore point', ([string]$view.N['ChoiceText'].Text))
             }
             'Quiet' {
                 $this.Expect($m.Outcome -eq 'failed', 'outcome is "failed"', ('outcome was ' + $m.Outcome))
@@ -12182,7 +12351,26 @@ class GuiCheck {
             $view.SyncHome()
             $cleanOpts = ($view.N['OptNoEscalate'].Visibility -eq 'Visible') -and ($view.N['OptNoRestore'].Visibility -eq 'Visible') -and ($view.N['OptKeep'].Visibility -ne 'Visible') -and ($view.N['TemplatePanel'].Visibility -ne 'Visible')
             $this.Expect($cleanOpts, 'Remove Office shows only its own options', 'wrong options are visible')
+
+            # the start page reacts to whether Office is on this PC
+            $view.OfficeHere = $false
+            $view.N['ActVerify'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect(($view.N['InstallCard'].Visibility -ne 'Visible') -and (-not $view.N['StartBtn'].IsEnabled), 'no Office: "Check and repair my Office" cannot start', 'it can')
+            $this.Expect(([string]$view.N['HomeStatus'].Text) -like '*No Office was found*', '...and says to install it first', ([string]$view.N['HomeStatus'].Text))
+            $view.N['ActAuto'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect(([string]$view.N['HomeStatus'].Text) -like '*simply installs it*', 'no Office: Fix Office for me says it simply installs it', ([string]$view.N['HomeStatus'].Text))
+            $view.OfficeHere = $true
+            $view.N['ActVerify'].IsChecked = $true
+            $view.SyncHome()
+            $appsOnly = ($view.N['InstallCard'].Visibility -eq 'Visible') -and ([string]$view.N['InstallHead'].Text -eq 'Apps to check') -and ($view.N['ProductRow'].Visibility -ne 'Visible') -and ($view.N['LangRow'].Visibility -ne 'Visible')
+            $this.Expect($appsOnly, 'with Office: "Check and repair my Office" shows only the apps to check', 'other rows are visible')
+            $view.N['ActInstall'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect(([string]$view.N['InstallHead'].Text -eq 'What to install') -and ($view.N['ProductRow'].Visibility -eq 'Visible'), '...and Install Office shows the whole card again', 'rows are missing')
             $view.N['ActDiagnose'].IsChecked = $true
+            $view.SenseOffice()
             $view.SyncHome()
 
             $ico = [ShortcutMaker]::EnsureIcon()
@@ -13075,6 +13263,7 @@ class SelfTest {
         [SelfTest]::Has('fixable problems are counted in the advice', $d.Recommend([object[]]@(), 2), 'OfficeRescue can fix 2 problem(s)')
         [SelfTest]::Eq('headline: healthy and nothing to do', [App]::CheckHeadline($c2, 'healthy', 0), 'Office is installed and looks healthy. Nothing needs fixing.')
         [SelfTest]::Has('headline: healthy, with fixes', [App]::CheckHeadline($c2, 'healthy', 1), 'can fix 1 problem')
+        [SelfTest]::Eq('headline: healthy, with optional fixes only', [App]::CheckHeadline($c2, 'healthy', 0, 3), 'Office is installed and looks healthy. Nothing needs fixing. 3 optional fixes are listed below.')
         [SelfTest]::Has('headline: damaged Office', [App]::CheckHeadline($c2, 'broken', 0), 'Next: Fix Office for me')
         [void]$c2.Report.Add('PEND.REBOOT', 'Pending', [Severity]::Fail, 'restart pending', '', '', $true)
         [SelfTest]::Has('headline: a blocker comes first', [App]::CheckHeadline($c2, 'healthy', 0), '1 problem(s) would stop an Office install')
@@ -13515,6 +13704,34 @@ class GuiSelfTest {
         [SelfTest]::Lacks('...unless "official removal only" is ticked', $rm, '-Aggressive')
         [SelfTest]::Has('...which is passed on', $rm, ' -NoEscalate ')
         [SelfTest]::Has('...and the summary says so', $r.Summary(), 'own tools only')
+
+        # what each action means for the Office on this PC
+        $n = [LaunchOptions]::new()
+        $n.OfficeHere = $false
+        [SelfTest]::Has('Fix Office for me on a PC without Office simply installs it', $n.OfficeNote(), 'simply installs it')
+        [SelfTest]::Check('...which is plain information, not a caution', (-not $n.OfficeCaution()), '')
+        [SelfTest]::Has('...and the question does not promise to remove an Office', $n.Confirmation(), 'Clear what is left of an old Office')
+        [SelfTest]::Lacks('...that is not there', $n.Confirmation(), 'Remove the Microsoft Office that is on this PC')
+        $n.Action = 'Verify'
+        [SelfTest]::Check('checking an Office that is not there cannot start', (-not $n.Possible()), '')
+        [SelfTest]::Has('...and the note points to step 2', $n.OfficeNote(), 'Step 2: Fix Office for me')
+        $n.Action = 'Clean'
+        [SelfTest]::Has('Remove Office without an installed Office still clears leftovers', $n.OfficeNote(), 'clears what is left')
+        [SelfTest]::Check('...and can start', $n.Possible(), '')
+        $n.OfficeHere = $true
+        $n.Action = 'Auto'
+        [SelfTest]::Has('Fix Office for me with Office installed says it reinstalls it', $n.OfficeNote(), 'removes it and installs it again')
+        [SelfTest]::Check('...as a caution', $n.OfficeCaution(), '')
+        $n.Action = 'Install'
+        [SelfTest]::Has('Install Office next to an installed Office adds the apps', $n.OfficeNote(), 'adds the apps you choose')
+        $n.Action = 'Diagnose'
+        [SelfTest]::Eq('the check needs no note', $n.OfficeNote(), '')
+        $n.Action = 'Verify'
+        [SelfTest]::Check('checking an installed Office can start', $n.Possible(), '')
+        [SelfTest]::Eq('...and needs no note', $n.OfficeNote(), '')
+        $n.Demo = 'Success'
+        $n.OfficeHere = $false
+        [SelfTest]::Check('a demo can always start', $n.Possible(), '')
     }
 
     # the "can fix" list, repair runs and what comes next
@@ -13594,6 +13811,19 @@ class GuiSelfTest {
         $dm.Apply([GuiSelfTest]::E('fixed', @{ id = 'WINHEALTH'; title = 'x'; state = 'fixed'; message = 'm'; restart = $true }), $t0)
         $dm.Apply([GuiSelfTest]::E('done', @{ code = 10; ok = $true; restart = $true; message = 'demo' }), $t0)
         [SelfTest]::Eq('a demo never suggests a next step', $dm.NextAction(), '')
+        $pv = [RunModel]::new()
+        $pv.Action = 'Clean'
+        $pv.Preview = $true
+        $pv.Apply([GuiSelfTest]::E('choice', @{ text = 'Restore point: one would be made before Office is removed.' }), $t0)
+        $pv.Apply([GuiSelfTest]::E('choice', @{ text = 'Restore point: one would be made before Office is removed.' }), $t0)
+        $pv.Apply([GuiSelfTest]::E('choice', @{ text = 'Leftovers: only Microsoft''s own tools would be used. Anything they leave behind would stay.' }), $t0)
+        $pv.Apply([GuiSelfTest]::E('done', @{ code = 0; ok = $true; restart = $false; message = 'Preview finished: nothing was removed.' }), $t0)
+        [SelfTest]::Eq('what the options did is kept, each line once', $pv.Choices.Count, 2)
+        [SelfTest]::Check('...and the view is told to draw it', $pv.DirtyChoices, '')
+        [SelfTest]::Eq('a preview of Remove Office offers no "Next: Install Office"', $pv.NextAction(), '')
+        [SelfTest]::Has('...and says nothing was changed', $pv.Next(), 'only a preview')
+        [SelfTest]::Has('...and how to do it for real', $pv.Next(), 'untick "Preview only"')
+        [SelfTest]::Has('the copied summary lists the options', $pv.SummaryText(), 'Your options: Leftovers')
         [SelfTest]::Has('...and says Windows is not really restarted', $dm.Next(), 'This was a demo')
 
         $a = [RunModel]::new()
@@ -13793,6 +14023,9 @@ class GuiSelfTest {
             [SelfTest]::Check('the view was asked to draw', ($view.Renders -gt 0), '')
             [SelfTest]::Check('a finished run is no longer running', (-not $ctl.Running()), '')
             [SelfTest]::Has('the engine''s own closing message is kept', $m.Message, 'demo')
+            [SelfTest]::Eq('what the options did arrives as two lines', $m.Choices.Count, 2)
+            [SelfTest]::Has('...the restore point', ($m.Choices -join ' '), 'Restore point: made')
+            [SelfTest]::Has('...and the leftovers', ($m.Choices -join ' '), 'Leftovers: none')
             [SelfTest]::Check('the stop flag file is cleaned up', (@(Get-ChildItem -Path $work -Filter 'cancel-*.flag' -ErrorAction SilentlyContinue).Count -eq 0), '')
             $again = $ctl.Launch($o, [datetime]::Now)
             [SelfTest]::Check('a second run can start after the first', $again, '')
@@ -13947,6 +14180,30 @@ class GuiSelfTest {
             [SelfTest]::Eq('the answer arrives as one finding', $f.Count, 1)
             [SelfTest]::Check('...which names the edition', ($f.Count -eq 1 -and $f[0].Title -like '*Excel 2021*'), $(if ($f.Count -eq 1) { $f[0].Title } else { 'no finding' }))
             [SelfTest]::Check('...and lists the functions that need it', ($f.Count -eq 1 -and $f[0].Detail -like '*XLOOKUP*'), '')
+
+            # "Install Office" with an Excel file that needs a newer Office than the chosen one: the preview
+            # stops before any change and says why, like a real run would
+            if ([EnvUtil]::OnWindows()) {
+                $p = [LaunchOptions]::new()
+                $p.Action = 'Install'
+                $p.Product = '2019-HomeBusiness'
+                $p.TemplatePath = $book
+                $p.DryRun = $true
+                [SelfTest]::Check('a preview install starts', $ctl.Launch($p, [datetime]::Now), '')
+                [void][GuiSelfTest]::Drive($ctl, 90)
+                $pm = $ctl.Model
+                [SelfTest]::Check('...it is marked as a preview', ($pm.Preview -and $pm.Title -like 'Preview:*'), $pm.Title)
+                [SelfTest]::Eq('...it stops: Office 2019 is too old for the file', $pm.Outcome, 'failed')
+                [SelfTest]::Check('...with a finding that stops the install (so "Try anyway" is offered)', $pm.HasBlockingFinding(), '')
+                $said = $pm.Choices -join ' '
+                [SelfTest]::Has('...the options say the preview changes nothing', $said, 'Preview only')
+                [SelfTest]::Has('...and what the Excel file needs', $said, 'sample.xlsx: it needs Excel 2021 or newer')
+                [SelfTest]::Has('...and that nothing was changed', $said, 'Nothing was changed')
+                [SelfTest]::Has('...the advice names a newer product', $pm.Message, 'Choose a newer product')
+                [SelfTest]::Has('...and the hint says a real run would stop too', $pm.Next(), 'a real run would stop here too')
+                [SelfTest]::Eq('...no next step is offered after a preview', $pm.NextAction(), '')
+            }
+            else { [Ui]::Info('(the install preview with an Excel file runs on Windows only)') }
             $ctl.Dispose()
         }
         finally {
@@ -14194,13 +14451,17 @@ class App {
         return 'M365-Home'
     }
 
-    # Settles the product (chooser when someone is at the keyboard) and checks it against the template.
-    # Returns $false when the user backs out.
-    static [bool] PrepareProduct([Ctx]$ctx) {
+    # Settles the product (chooser when someone is at the keyboard) and checks it against the Excel file.
+    # Returns Success; Cancelled when the person backs out; Failed when the window stops before any change
+    # because the Office would be too old for the file.
+    static [int] PrepareProduct([Ctx]$ctx) {
         $need = -1
+        $file = ''
         if (-not [string]::IsNullOrWhiteSpace($ctx.TemplatePath)) {
             [Ui]::Step('Reading the Excel template to see which Office version it needs')
+            $file = [System.IO.Path]::GetFileName(([string]$ctx.TemplatePath).Trim().Trim([char]'"'))
             $need = [App]::ScanTemplate($ctx)
+            if ($need -lt 0) { [Ui]::Choice('Excel file ' + $file + ': it could not be read, so it did not decide which Office is installed (the details say why).') }
         }
         $auto = ([string]::IsNullOrWhiteSpace($ctx.ProductKey) -or ($ctx.ProductKey -ieq 'Auto'))
         if ($auto) {
@@ -14218,13 +14479,28 @@ class App {
             }
         }
         if ($need -ge 0) {
+            $needText = [FunctionTable]::LevelName($need) + ' or newer'
+            if ($need -ge 7) { $needText = 'Microsoft 365' }
             $prod = [Catalog]::Find($ctx.ProductKey)
             if (($null -ne $prod) -and ([Catalog]::LevelRank([string]$prod.Family) -lt $need)) {
+                $older = 'Excel file ' + $file + ': it needs ' + $needText + ', but ' + $prod.Label + ' is older, so some of its formulas would show #NAME?.'
                 [Ui]::Warn($prod.Label + ' is older than this template needs (' + [FunctionTable]::LevelName($need) + '). Some formulas would show #NAME? in Excel.')
-                if (-not [Ui]::Confirm('Install it anyway?', $ctx.Yes, $ctx.Interactive)) { return $false }
+                if ([EventBus]::Enabled -and -not $ctx.Force) {
+                    # the window cannot ask: stop before anything is changed, and let the person decide
+                    $better = [string]([Catalog]::Find([TemplateScanner]::SuggestProduct($need))).Label
+                    [Ui]::Choice($older + ' Nothing was changed.')
+                    [EventBus]::Emit('finding', @{ id = 'TEMPLATE.TOO.OLD'; severity = 'Fail'; title = ($prod.Label + ' is too old for ' + $file); detail = ('The file uses functions from ' + $needText + '. In ' + $prod.Label + ' those formulas would show #NAME?.'); fix = ('Choose a newer product under Product, for example ' + $better + ', or press "Try anyway" to install ' + $prod.Label + ' all the same.'); blocking = $true })
+                    $ctx.ResultMessage = 'Nothing was changed. ' + $file + ' needs ' + $needText + ', and ' + $prod.Label + ' is older. Choose a newer product (for example ' + $better + '), or press "Try anyway".'
+                    return [int][ExitCode]::Failed
+                }
+                if (-not [Ui]::Confirm('Install it anyway?', $ctx.Yes, $ctx.Interactive)) { return [int][ExitCode]::Cancelled }
+                if ($ctx.DryRun) { [Ui]::Choice($older + ' It would be installed anyway, as you chose.') }
+                else { [Ui]::Choice($older + ' It is installed anyway, as you chose.') }
             }
+            elseif ($null -ne $prod) { [Ui]::Choice('Excel file ' + $file + ': it needs ' + $needText + '. ' + $prod.Label + ' has that, so its formulas will work.') }
+            else { [Ui]::Choice('Excel file ' + $file + ': it needs ' + $needText + '.') }
         }
-        return $true
+        return [int][ExitCode]::Success
     }
 
     # modes
@@ -14241,7 +14517,9 @@ class App {
         $diag.Run($false)
         $hyps = $diag.Hypotheses()
         $offers = [App]::OffersFor($ctx, $state, 'Diagnose')
-        $next = $diag.Recommend($hyps, $offers.Length)
+        $ticked = @($offers | Where-Object { $_.Ticked }).Count
+        $next = $diag.Recommend($hyps, $ticked, ($offers.Length - $ticked))
+        if ($ctx.Deep) { [Ui]::Choice('Deeper checks: included (90 days of events, and a check of every Windows system file).') }
         [App]::PrintSummary($ctx, $hyps, $next)
         [App]::PublishOffers($ctx, $offers)
         $health = $diag.OfficeHealth()
@@ -14253,7 +14531,7 @@ class App {
             [Ui]::Info('Machine-readable copy: ' + $paths[1])
         }
         [EventBus]::Phase('diagnose', 'ok', 'Report saved')
-        $ctx.ResultMessage = [App]::CheckHeadline($ctx, $health, $offers.Length)
+        $ctx.ResultMessage = [App]::CheckHeadline($ctx, $health, $ticked, ($offers.Length - $ticked))
         $rc = [int][ExitCode]::Success
         # someone at the keyboard (the text menu, or -Mode Diagnose in a console) can fix right away
         if ($ctx.Interactive -and (-not [EventBus]::Enabled) -and $offers.Length -gt 0 -and $ctx.IsAdmin -and (-not $failure)) {
@@ -14286,15 +14564,20 @@ class App {
     }
 
     # One line for the end of a check: the verdict, and whether OfficeRescue can fix things.
-    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable) {
+    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable) { return [App]::CheckHeadline($ctx, $health, $fixable, 0) }
+
+    # $fixable: offers ticked because a problem asks for them; $optional: unticked ones (clean-ups, optional checks).
+    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable, [int]$optional) {
         $b = @($ctx.Report.Blockers()).Count
         $fix = ''
         if ($fixable -eq 1) { $fix = ' OfficeRescue can fix 1 problem for you: see below.' }
         elseif ($fixable -gt 1) { $fix = ' OfficeRescue can fix ' + [string]$fixable + ' problems for you: see below.' }
+        elseif ($optional -eq 1) { $fix = ' 1 optional fix is listed below.' }
+        elseif ($optional -gt 1) { $fix = ' ' + [string]$optional + ' optional fixes are listed below.' }
         if ($b -gt 0) { return ([string]$b + ' problem(s) would stop an Office install.' + $fix) }
         if ($health -eq 'healthy') {
             if ($fixable -gt 0) { return ('Office is installed and looks healthy.' + $fix) }
-            return 'Office is installed and looks healthy. Nothing needs fixing.'
+            return ('Office is installed and looks healthy. Nothing needs fixing.' + $fix)
         }
         if ($health -eq 'broken') { return ('Office on this PC is damaged or half removed. Next: Fix Office for me.' + $fix) }
         return ('No Office is installed yet. Next: Fix Office for me.' + $fix)
@@ -14426,6 +14709,12 @@ class App {
         $cleaner = [Cleaner]::new($ctx, $state, $odt)
         $r = $cleaner.Run($true)
         if ($r.Declined) { return [int][ExitCode]::Cancelled }
+        if ($ctx.DryRun) {
+            if ($state.HasOffice()) { $ctx.ResultMessage = 'Preview finished: nothing was removed. A real run would remove the Office listed in the details.' }
+            else { $ctx.ResultMessage = 'Preview finished: no Office was found, so there is nothing to remove.' }
+            [Ui]::Ok($ctx.ResultMessage)
+            return [int][ExitCode]::Success
+        }
         if ($r.NeedsReboot) { $ctx.ResultMessage = 'Office is removed. Restart Windows before installing.'; return [int][ExitCode]::RestartNeeded }
         if ($r.Clean) { $ctx.ResultMessage = 'Office is removed.'; return [int][ExitCode]::Success }
         $ctx.ResultMessage = 'Some traces remain: ' + ($r.Remaining -join ' ')
@@ -14492,8 +14781,8 @@ class App {
             return [int][ExitCode]::Failed
         }
         if ($ctx.DryRun) {
-            [Ui]::Ok('Dry run finished. Nothing was changed.')
-            $ctx.ResultMessage = 'Dry run finished. Nothing was changed.'
+            $ctx.ResultMessage = 'Preview finished: nothing was changed. The steps and "Your options" show what a real run would do.'
+            [Ui]::Ok($ctx.ResultMessage)
             return [int][ExitCode]::Success
         }
         $v = [App]::Verify($ctx, $r.Plan)
@@ -14510,7 +14799,8 @@ class App {
 
     static [int] Install([Ctx]$ctx) {
         if (-not [App]::RequireAdmin($ctx)) { $ctx.ResultMessage = 'This needs administrator rights.'; return [int][ExitCode]::Usage }
-        if (-not [App]::PrepareProduct($ctx)) { return [int][ExitCode]::Cancelled }
+        $pp = [App]::PrepareProduct($ctx)
+        if ($pp -ne [int][ExitCode]::Success) { return $pp }
         $state = [OfficeState]::new($ctx)
         $state.Refresh()
         if ($state.HasOffice()) {
@@ -14535,7 +14825,12 @@ class App {
         # small, harmless problems (a service switched off, the clock, a dead proxy) are fixed on the way
         $quick = [App]::QuickFixIds($ctx, $state)
         if ($quick.Length -gt 0) {
-            if ($ctx.DryRun) { [Ui]::Info('[dry-run] would fix first: ' + ($quick -join ', ')) }
+            if ($ctx.DryRun) {
+                [Ui]::Info('[dry-run] would fix first: ' + ($quick -join ', '))
+                $names = [System.Collections.Generic.List[string]]::new()
+                foreach ($id in $quick) { $names.Add(([RepairCatalog]::Find($id)).Title) }
+                [Ui]::Choice('Preview: these small problems would be fixed first: ' + ($names.ToArray() -join '; ') + '.')
+            }
             else {
                 [Ui]::Step('Fixing small problems first')
                 [EventBus]::Phase('preflight', 'note', 'Fixing small problems first')
@@ -14565,7 +14860,8 @@ class App {
         $warns = [int]$ctx.Report.Count([Severity]::Warn) + [int]$ctx.Report.Count([Severity]::Fail)
         if ($warns -gt 0) { [EventBus]::Phase('preflight', 'warn', ([string]$warns + ' warning(s), nothing blocks the install')) }
         else { [EventBus]::Phase('preflight', 'ok', 'Nothing in the way') }
-        if (-not [App]::PrepareProduct($ctx)) { return [int][ExitCode]::Cancelled }
+        $pp = [App]::PrepareProduct($ctx)
+        if ($pp -ne [int][ExitCode]::Success) { return $pp }
 
         $state.Refresh()
         $odt = [OdtManager]::new($ctx)
@@ -14694,6 +14990,9 @@ class App {
             [Ui]::Fail($ctx.WorkProblem)
             $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Check and fix this PC" and send the report.'
             return [int][ExitCode]::Failed
+        }
+        if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and $ctx.DryRun) {
+            [Ui]::Choice('Preview only: nothing on this PC is changed. The steps show what a real run would do.')
         }
         if ((@('Auto', 'Clean', 'Install', 'Repair') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
             $lock = [App]::TakeEngineLock()

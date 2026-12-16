@@ -158,13 +158,17 @@ class Diagnoser {
     [string] OfficeHealth() { return [Diagnoser]::Health($this.State, $this.Ctx.Report) }
 
     # One plain sentence telling the person what to do next. $fixable: how many repairs OfficeRescue offers.
-    [string] Recommend([object[]]$hyps, [int]$fixable) {
+    [string] Recommend([object[]]$hyps, [int]$fixable) { return $this.Recommend($hyps, $fixable, 0) }
+
+    # $fixable: repairs ticked because a problem asks for them; $optional: the unticked, optional ones.
+    [string] Recommend([object[]]$hyps, [int]$fixable, [int]$optional) {
         $hw = 0
         foreach ($h in $hyps) { if ($h.Id -eq 'H-HARDWARE') { $hw = [int]$h.Score } }
         $tail = ''
         if ($hw -ge 40) { $tail = ' Disk or hardware warnings are present: back up important files before doing anything heavy.' }
         $offer = ''
         if ($fixable -gt 0) { $offer = ' OfficeRescue can fix ' + [string]$fixable + ' problem(s) for you: see "What OfficeRescue can fix" (in the window: tick them and press "Fix the ticked problems").' }
+        elseif ($optional -gt 0) { $offer = ' Nothing needs fixing, but "What OfficeRescue can fix" lists ' + [string]$optional + ' optional fix(es), such as freeing disk space.' }
         $blockers = $this.Ctx.Report.Blockers()
         if ($blockers.Count -gt 0) {
             return ('Fix the ' + [string]$blockers.Count + ' problem(s) marked [blocks install] first, then check this PC again. Installing now would most likely fail the same way.' + $offer + $tail)

@@ -237,13 +237,17 @@ class App {
         return 'M365-Home'
     }
 
-    # Settles the product (chooser when someone is at the keyboard) and checks it against the template.
-    # Returns $false when the user backs out.
-    static [bool] PrepareProduct([Ctx]$ctx) {
+    # Settles the product (chooser when someone is at the keyboard) and checks it against the Excel file.
+    # Returns Success; Cancelled when the person backs out; Failed when the window stops before any change
+    # because the Office would be too old for the file.
+    static [int] PrepareProduct([Ctx]$ctx) {
         $need = -1
+        $file = ''
         if (-not [string]::IsNullOrWhiteSpace($ctx.TemplatePath)) {
             [Ui]::Step('Reading the Excel template to see which Office version it needs')
+            $file = [System.IO.Path]::GetFileName(([string]$ctx.TemplatePath).Trim().Trim([char]'"'))
             $need = [App]::ScanTemplate($ctx)
+            if ($need -lt 0) { [Ui]::Choice('Excel file ' + $file + ': it could not be read, so it did not decide which Office is installed (the details say why).') }
         }
         $auto = ([string]::IsNullOrWhiteSpace($ctx.ProductKey) -or ($ctx.ProductKey -ieq 'Auto'))
         if ($auto) {
@@ -261,13 +265,28 @@ class App {
             }
         }
         if ($need -ge 0) {
+            $needText = [FunctionTable]::LevelName($need) + ' or newer'
+            if ($need -ge 7) { $needText = 'Microsoft 365' }
             $prod = [Catalog]::Find($ctx.ProductKey)
             if (($null -ne $prod) -and ([Catalog]::LevelRank([string]$prod.Family) -lt $need)) {
+                $older = 'Excel file ' + $file + ': it needs ' + $needText + ', but ' + $prod.Label + ' is older, so some of its formulas would show #NAME?.'
                 [Ui]::Warn($prod.Label + ' is older than this template needs (' + [FunctionTable]::LevelName($need) + '). Some formulas would show #NAME? in Excel.')
-                if (-not [Ui]::Confirm('Install it anyway?', $ctx.Yes, $ctx.Interactive)) { return $false }
+                if ([EventBus]::Enabled -and -not $ctx.Force) {
+                    # the window cannot ask: stop before anything is changed, and let the person decide
+                    $better = [string]([Catalog]::Find([TemplateScanner]::SuggestProduct($need))).Label
+                    [Ui]::Choice($older + ' Nothing was changed.')
+                    [EventBus]::Emit('finding', @{ id = 'TEMPLATE.TOO.OLD'; severity = 'Fail'; title = ($prod.Label + ' is too old for ' + $file); detail = ('The file uses functions from ' + $needText + '. In ' + $prod.Label + ' those formulas would show #NAME?.'); fix = ('Choose a newer product under Product, for example ' + $better + ', or press "Try anyway" to install ' + $prod.Label + ' all the same.'); blocking = $true })
+                    $ctx.ResultMessage = 'Nothing was changed. ' + $file + ' needs ' + $needText + ', and ' + $prod.Label + ' is older. Choose a newer product (for example ' + $better + '), or press "Try anyway".'
+                    return [int][ExitCode]::Failed
+                }
+                if (-not [Ui]::Confirm('Install it anyway?', $ctx.Yes, $ctx.Interactive)) { return [int][ExitCode]::Cancelled }
+                if ($ctx.DryRun) { [Ui]::Choice($older + ' It would be installed anyway, as you chose.') }
+                else { [Ui]::Choice($older + ' It is installed anyway, as you chose.') }
             }
+            elseif ($null -ne $prod) { [Ui]::Choice('Excel file ' + $file + ': it needs ' + $needText + '. ' + $prod.Label + ' has that, so its formulas will work.') }
+            else { [Ui]::Choice('Excel file ' + $file + ': it needs ' + $needText + '.') }
         }
-        return $true
+        return [int][ExitCode]::Success
     }
 
     # modes
@@ -284,7 +303,9 @@ class App {
         $diag.Run($false)
         $hyps = $diag.Hypotheses()
         $offers = [App]::OffersFor($ctx, $state, 'Diagnose')
-        $next = $diag.Recommend($hyps, $offers.Length)
+        $ticked = @($offers | Where-Object { $_.Ticked }).Count
+        $next = $diag.Recommend($hyps, $ticked, ($offers.Length - $ticked))
+        if ($ctx.Deep) { [Ui]::Choice('Deeper checks: included (90 days of events, and a check of every Windows system file).') }
         [App]::PrintSummary($ctx, $hyps, $next)
         [App]::PublishOffers($ctx, $offers)
         $health = $diag.OfficeHealth()
@@ -296,7 +317,7 @@ class App {
             [Ui]::Info('Machine-readable copy: ' + $paths[1])
         }
         [EventBus]::Phase('diagnose', 'ok', 'Report saved')
-        $ctx.ResultMessage = [App]::CheckHeadline($ctx, $health, $offers.Length)
+        $ctx.ResultMessage = [App]::CheckHeadline($ctx, $health, $ticked, ($offers.Length - $ticked))
         $rc = [int][ExitCode]::Success
         # someone at the keyboard (the text menu, or -Mode Diagnose in a console) can fix right away
         if ($ctx.Interactive -and (-not [EventBus]::Enabled) -and $offers.Length -gt 0 -and $ctx.IsAdmin -and (-not $failure)) {
@@ -329,15 +350,20 @@ class App {
     }
 
     # One line for the end of a check: the verdict, and whether OfficeRescue can fix things.
-    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable) {
+    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable) { return [App]::CheckHeadline($ctx, $health, $fixable, 0) }
+
+    # $fixable: offers ticked because a problem asks for them; $optional: unticked ones (clean-ups, optional checks).
+    static [string] CheckHeadline([Ctx]$ctx, [string]$health, [int]$fixable, [int]$optional) {
         $b = @($ctx.Report.Blockers()).Count
         $fix = ''
         if ($fixable -eq 1) { $fix = ' OfficeRescue can fix 1 problem for you: see below.' }
         elseif ($fixable -gt 1) { $fix = ' OfficeRescue can fix ' + [string]$fixable + ' problems for you: see below.' }
+        elseif ($optional -eq 1) { $fix = ' 1 optional fix is listed below.' }
+        elseif ($optional -gt 1) { $fix = ' ' + [string]$optional + ' optional fixes are listed below.' }
         if ($b -gt 0) { return ([string]$b + ' problem(s) would stop an Office install.' + $fix) }
         if ($health -eq 'healthy') {
             if ($fixable -gt 0) { return ('Office is installed and looks healthy.' + $fix) }
-            return 'Office is installed and looks healthy. Nothing needs fixing.'
+            return ('Office is installed and looks healthy. Nothing needs fixing.' + $fix)
         }
         if ($health -eq 'broken') { return ('Office on this PC is damaged or half removed. Next: Fix Office for me.' + $fix) }
         return ('No Office is installed yet. Next: Fix Office for me.' + $fix)
@@ -469,6 +495,12 @@ class App {
         $cleaner = [Cleaner]::new($ctx, $state, $odt)
         $r = $cleaner.Run($true)
         if ($r.Declined) { return [int][ExitCode]::Cancelled }
+        if ($ctx.DryRun) {
+            if ($state.HasOffice()) { $ctx.ResultMessage = 'Preview finished: nothing was removed. A real run would remove the Office listed in the details.' }
+            else { $ctx.ResultMessage = 'Preview finished: no Office was found, so there is nothing to remove.' }
+            [Ui]::Ok($ctx.ResultMessage)
+            return [int][ExitCode]::Success
+        }
         if ($r.NeedsReboot) { $ctx.ResultMessage = 'Office is removed. Restart Windows before installing.'; return [int][ExitCode]::RestartNeeded }
         if ($r.Clean) { $ctx.ResultMessage = 'Office is removed.'; return [int][ExitCode]::Success }
         $ctx.ResultMessage = 'Some traces remain: ' + ($r.Remaining -join ' ')
@@ -535,8 +567,8 @@ class App {
             return [int][ExitCode]::Failed
         }
         if ($ctx.DryRun) {
-            [Ui]::Ok('Dry run finished. Nothing was changed.')
-            $ctx.ResultMessage = 'Dry run finished. Nothing was changed.'
+            $ctx.ResultMessage = 'Preview finished: nothing was changed. The steps and "Your options" show what a real run would do.'
+            [Ui]::Ok($ctx.ResultMessage)
             return [int][ExitCode]::Success
         }
         $v = [App]::Verify($ctx, $r.Plan)
@@ -553,7 +585,8 @@ class App {
 
     static [int] Install([Ctx]$ctx) {
         if (-not [App]::RequireAdmin($ctx)) { $ctx.ResultMessage = 'This needs administrator rights.'; return [int][ExitCode]::Usage }
-        if (-not [App]::PrepareProduct($ctx)) { return [int][ExitCode]::Cancelled }
+        $pp = [App]::PrepareProduct($ctx)
+        if ($pp -ne [int][ExitCode]::Success) { return $pp }
         $state = [OfficeState]::new($ctx)
         $state.Refresh()
         if ($state.HasOffice()) {
@@ -578,7 +611,12 @@ class App {
         # small, harmless problems (a service switched off, the clock, a dead proxy) are fixed on the way
         $quick = [App]::QuickFixIds($ctx, $state)
         if ($quick.Length -gt 0) {
-            if ($ctx.DryRun) { [Ui]::Info('[dry-run] would fix first: ' + ($quick -join ', ')) }
+            if ($ctx.DryRun) {
+                [Ui]::Info('[dry-run] would fix first: ' + ($quick -join ', '))
+                $names = [System.Collections.Generic.List[string]]::new()
+                foreach ($id in $quick) { $names.Add(([RepairCatalog]::Find($id)).Title) }
+                [Ui]::Choice('Preview: these small problems would be fixed first: ' + ($names.ToArray() -join '; ') + '.')
+            }
             else {
                 [Ui]::Step('Fixing small problems first')
                 [EventBus]::Phase('preflight', 'note', 'Fixing small problems first')
@@ -608,7 +646,8 @@ class App {
         $warns = [int]$ctx.Report.Count([Severity]::Warn) + [int]$ctx.Report.Count([Severity]::Fail)
         if ($warns -gt 0) { [EventBus]::Phase('preflight', 'warn', ([string]$warns + ' warning(s), nothing blocks the install')) }
         else { [EventBus]::Phase('preflight', 'ok', 'Nothing in the way') }
-        if (-not [App]::PrepareProduct($ctx)) { return [int][ExitCode]::Cancelled }
+        $pp = [App]::PrepareProduct($ctx)
+        if ($pp -ne [int][ExitCode]::Success) { return $pp }
 
         $state.Refresh()
         $odt = [OdtManager]::new($ctx)
@@ -737,6 +776,9 @@ class App {
             [Ui]::Fail($ctx.WorkProblem)
             $ctx.ResultMessage = 'Nothing was changed. ' + $ctx.WorkProblem + ' Restart Windows and try again; if it keeps happening, run "Check and fix this PC" and send the report.'
             return [int][ExitCode]::Failed
+        }
+        if ((@('Auto', 'Clean', 'Install') -contains $ctx.Mode) -and $ctx.DryRun) {
+            [Ui]::Choice('Preview only: nothing on this PC is changed. The steps show what a real run would do.')
         }
         if ((@('Auto', 'Clean', 'Install', 'Repair') -contains $ctx.Mode) -and (-not $ctx.DryRun)) {
             $lock = [App]::TakeEngineLock()

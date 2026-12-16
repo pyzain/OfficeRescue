@@ -28,6 +28,8 @@ class Ui {
     static [void] Warn([string]$t) { [EventBus]::Log('warn', $t); [Ui]::Line('  [warn] ' + $t, 'Yellow') }
     static [void] Fail([string]$t) { [EventBus]::Log('fail', $t); [Ui]::Line('  [FAIL] ' + $t, 'Red') }
     static [void] Step([string]$t) { [EventBus]::Log('step', $t); [Ui]::Line('>> ' + $t, 'Cyan') }
+    # What one of the person's options did in this run: the window lists these under "Your options".
+    static [void] Choice([string]$t) { [EventBus]::Emit('choice', @{ text = $t }); [EventBus]::Log('info', $t); [Ui]::Line('  [opt ] ' + $t, 'Cyan') }
 
     static [int] Width() {
         $w = 110

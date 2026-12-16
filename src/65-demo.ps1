@@ -71,11 +71,13 @@ class DemoEngine {
     hidden [void] Clean() {
         [EventBus]::Phase('preflight', 'ok', 'Nothing in the way')
         [EventBus]::Phase('clean', 'start', 'Step 1 of 3: official removal (Office Deployment Tool)')
+        [Ui]::Choice('Restore point: made before Office was removed ("OfficeRescue: before Office removal").')
         [Ui]::Step('Step 1 of 3: official removal with the Office Deployment Tool')
         $this.Section('Office removal (ODT)')
         for ($i = 0; $i -lt 8; $i++) { $this.Tick('files are being written', 400000, 800000, 5) }
         [Ui]::Ok('Office Deployment Tool finished the removal.')
         [Ui]::Ok('Clean slate: no Office traces left.')
+        [Ui]::Choice('Leftovers: none. Microsoft''s own tools removed everything.')
         [EventBus]::Phase('clean', 'ok', 'Done')
     }
 

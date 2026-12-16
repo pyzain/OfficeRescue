@@ -24,6 +24,8 @@ class WpfView : GuiView {
     [string] $LastFault = ''
     [datetime] $LastFaultAt = [datetime]::MinValue
     [OwnedOffice] $Owned = $null
+    # whether Office is on this PC, looked at each time the start page opens
+    [bool] $OfficeHere = $true
     # the tick boxes of the "can fix" list, by repair id, and the run they were drawn for
     [hashtable] $FixBoxes
     [object] $OffersModel = $null
@@ -117,6 +119,13 @@ class WpfView : GuiView {
         $it.Tag = $tag
         $it.IsEnabled = $enabled
         return $it
+    }
+
+    # Office apps on the disk, or Click-to-Run products registered: either means Office is here.
+    [void] SenseOffice() {
+        $apps = @()
+        try { $apps = @([OfficeState]::AppsOnDisk()) } catch { }
+        $this.OfficeHere = ($apps.Count -gt 0) -or ($null -ne $this.Owned -and @($this.Owned.Installed).Count -gt 0)
     }
 
     hidden [void] FillChoices() {
@@ -337,6 +346,7 @@ class WpfView : GuiView {
         $o.NoRestorePoint = ($this.N['OptNoRestore'].IsChecked -eq $true)
         $o.NoEscalate = ($this.N['OptNoEscalate'].IsChecked -eq $true)
         $o.Silent = ($this.N['OptSilent'].IsChecked -eq $true)
+        $o.OfficeHere = $this.OfficeHere
         $o.DropUnused()
         return $o
     }
@@ -388,8 +398,13 @@ class WpfView : GuiView {
     [void] SyncHome() {
         if ($this.Quiet -or $null -eq $this.Win -or $this.Page -ne 'home') { return }
         $action = $this.SelectedAction()
-        $needsApps = (@('Auto', 'Install', 'Verify') -contains $action)
+        $needsApps = (@('Auto', 'Install') -contains $action) -or ($action -eq 'Verify' -and $this.OfficeHere)
         $this.Vis('InstallCard', $needsApps)
+        $full = ($action -ne 'Verify')
+        $this.Vis('ProductRow', $full)
+        $this.Vis('ExtrasRow', $full)
+        $this.Vis('LangRow', $full)
+        if ($full) { $this.SetText('InstallHead', 'What to install') } else { $this.SetText('InstallHead', 'Apps to check') }
         $prod = $this.TagOf('ProductBox', 'Auto')
         if ($prod -ne $this.LastProduct) {
             $this.LastProduct = $prod
@@ -404,12 +419,6 @@ class WpfView : GuiView {
         $this.Vis('OptNoEscalate', ($use -contains 'NoEscalate'))
         $this.Vis('OptSilent', ($use -contains 'Silent'))
         $this.Vis('TemplatePanel', ($use -contains 'Template'))
-        $full = ($action -ne 'Verify')
-        $this.N['ProductBox'].IsEnabled = $full
-        $this.N['LangBox'].IsEnabled = $full
-        $this.N['ArchBox'].IsEnabled = $full
-        $this.N['AddVisio'].IsEnabled = $full
-        $this.N['AddProject'].IsEnabled = $full
 
         $o = $this.ReadOptions()
         $label = $o.Headline()
@@ -428,12 +437,22 @@ class WpfView : GuiView {
             $status = 'Administrator rights are needed for this. Use the "Restart as administrator" button at the top.'
             $color = '#9A6700'
         }
-        elseif ($o.ChangesSystem()) {
-            $status = 'Have about 10 GB of free disk space and a working internet connection ready.'
+        else {
+            $note = $o.OfficeNote()
+            if ($note.Length -gt 0) {
+                $status = $note
+                if ($o.OfficeCaution()) { $color = '#9A6700' }
+            }
+            if ($o.ChangesSystem() -and (@('Auto', 'Install') -contains $action)) {
+                $status = ($status + ' Have about 10 GB of free disk space and a working internet connection ready.').Trim()
+            }
+            elseif ($o.ChangesSystem() -and $action -eq 'Clean') {
+                $status = ($status + ' Keep the internet connected: Microsoft''s removal tool is downloaded first.').Trim()
+            }
         }
         $this.SetText('HomeStatus', $status)
         $this.Paint('HomeStatus', $color)
-        $ready = ($problems.Length -eq 0) -and ((-not $o.ChangesSystem()) -or $this.Ctx.IsAdmin)
+        $ready = ($problems.Length -eq 0) -and ((-not $o.ChangesSystem()) -or $this.Ctx.IsAdmin) -and $o.Possible()
         $this.N['StartBtn'].IsEnabled = $ready
     }
 
@@ -725,6 +744,7 @@ class WpfView : GuiView {
             if ($null -ne $first) { $first.Content = [WpfView]::AutoLabel($this.Owned) }
         }
         catch { }
+        $this.SenseOffice()
         $this.UpdateTaskbar('None', 0.0)
         $this.SyncHome()
         $this.ShowResume()
@@ -750,6 +770,7 @@ class WpfView : GuiView {
         $this.OffersCount = -1
         $this.Vis('FixCard', $false)
         $this.Vis('PlanCard', $false)
+        $this.Vis('ChoiceCard', $false)
         $this.N['LogExpander'].IsExpanded = $false
         $this.N['CopyBtn'].Content = 'Copy summary'
         $this.N['RightScroll'].ScrollToTop()
@@ -768,6 +789,7 @@ class WpfView : GuiView {
         $m.DirtyOffers = $false
         $m.DirtyHeader = $false
         $this.RenderPlan($m)
+        if ($m.DirtyChoices) { $this.RenderChoices($m); $m.DirtyChoices = $false }
         $this.RenderButtons($m)
         $this.RenderLive($m, $now)
         $this.RenderNow($m, $now)
@@ -842,12 +864,17 @@ class WpfView : GuiView {
                 'ok' {
                     $title = 'All done'
                     if ($m.Action -eq 'Diagnose' -or $m.Action -eq 'ScanTemplate') { $title = 'Check finished' }
+                    if ($m.Preview) { $title = 'Preview finished' }
                     $sub = $m.Message
                 }
                 'restart' { $title = 'Almost done: Windows must restart'; $sub = $m.Message }
                 'cancelled' { $title = 'Stopped'; $sub = $m.Message }
                 'crashed' { $title = 'The engine stopped unexpectedly'; $sub = $m.Message }
-                default { $title = 'It did not finish'; $sub = $m.Message }
+                default {
+                    $title = 'It did not finish'
+                    if ($m.Preview) { $title = 'Preview: a real run would stop here' }
+                    $sub = $m.Message
+                }
             }
         }
         else {
@@ -934,6 +961,15 @@ class WpfView : GuiView {
         elseif ($live.Tone -eq 'warn') { $this.UpdateTaskbar('Paused', 1.0) }
         elseif ($value -ge 0) { $this.UpdateTaskbar('Normal', ($value / 100.0)) }
         else { $this.UpdateTaskbar('Indeterminate', 0.0) }
+    }
+
+    # What the person's options did, one line each.
+    hidden [void] RenderChoices([RunModel]$m) {
+        if ($m.Choices.Count -eq 0) { $this.Vis('ChoiceCard', $false); return }
+        $lines = [System.Collections.Generic.List[string]]::new()
+        foreach ($c in $m.Choices) { $lines.Add('- ' + $c) }
+        $this.SetText('ChoiceText', ($lines.ToArray() -join ([Environment]::NewLine + [Environment]::NewLine)))
+        $this.Vis('ChoiceCard', $true)
     }
 
     hidden [void] RenderPlan([RunModel]$m) {

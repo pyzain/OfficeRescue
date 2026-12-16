@@ -139,18 +139,36 @@ class OfficeState {
         finally { $prodRoot.Dispose() }
     }
 
-    hidden [void] ReadFiles() {
-        $pf = [EnvUtil]::Get('ProgramFiles')
-        $pf86 = [EnvUtil]::Get('ProgramFiles(x86)')
-        $pd = [EnvUtil]::Get('ProgramData')
-        $cf = [EnvUtil]::Get('CommonProgramFiles')
+    # The folders Office apps live in: Click-to-Run and Windows Installer Office, 64 and 32-bit.
+    static [string[]] AppRoots() {
         $roots = [System.Collections.Generic.List[string]]::new()
-        foreach ($base in @($pf, $pf86)) {
+        foreach ($base in @([EnvUtil]::Get('ProgramFiles'), [EnvUtil]::Get('ProgramFiles(x86)'))) {
             if (-not $base) { continue }
             foreach ($rel in @('Microsoft Office\root\Office16', 'Microsoft Office\Office16', 'Microsoft Office\Office15', 'Microsoft Office\Office14')) {
                 $roots.Add([System.IO.Path]::Combine($base, $rel))
             }
         }
+        return $roots.ToArray()
+    }
+
+    # The Office apps on the disk, by program file (WINWORD.EXE ...): a quick look for the start page.
+    static [string[]] AppsOnDisk() {
+        $found = [System.Collections.Generic.List[string]]::new()
+        $roots = [OfficeState]::AppRoots()
+        foreach ($exe in [AppCatalog]::Executables()) {
+            foreach ($r in $roots) {
+                if ([System.IO.File]::Exists([System.IO.Path]::Combine($r, $exe))) { $found.Add($exe); break }
+            }
+        }
+        return $found.ToArray()
+    }
+
+    hidden [void] ReadFiles() {
+        $pf = [EnvUtil]::Get('ProgramFiles')
+        $pf86 = [EnvUtil]::Get('ProgramFiles(x86)')
+        $pd = [EnvUtil]::Get('ProgramData')
+        $cf = [EnvUtil]::Get('CommonProgramFiles')
+        $roots = [OfficeState]::AppRoots()
         foreach ($exe in [AppCatalog]::Executables()) {
             foreach ($r in $roots) {
                 $path = [System.IO.Path]::Combine($r, $exe)

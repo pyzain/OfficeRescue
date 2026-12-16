@@ -43,13 +43,13 @@ class GuiXaml {
             'Logo', 'Tagline', 'AdminBadge', 'AdminText', 'VersionText',
             'HomePage', 'AdminWarn', 'AdminWarnText', 'ElevateBtn', 'ResumeBar', 'ResumeText', 'ResumeBtn', 'ResumeHide',
             'ActAuto', 'ActDiagnose', 'ActClean', 'ActInstall', 'ActVerify',
-            'InstallCard', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
-            'AddVisio', 'AddProject', 'LangBox', 'ArchBox',
+            'InstallCard', 'InstallHead', 'ProductRow', 'ProductBox', 'ProductNote', 'AppsEss', 'AppsAll', 'AppsNone', 'AppsPanel',
+            'ExtrasRow', 'AddVisio', 'AddProject', 'LangRow', 'LangBox', 'ArchBox',
             'OptionsCard', 'MoreOptions', 'OptPreview', 'OptKeep', 'OptDeep', 'OptNoRestore', 'OptNoEscalate', 'OptSilent',
             'TemplatePanel', 'TemplateBox', 'TemplateBrowse',
             'HomeSummary', 'HomeStatus', 'ToolsBtn', 'DemoBtn', 'StartBtn',
             'RunPage', 'RightScroll', 'Banner', 'BannerTitle', 'BannerSub', 'LiveHead', 'LiveDetail', 'BeatLine',
-            'StepsPanel', 'PlanCard', 'PlanText',
+            'StepsPanel', 'PlanCard', 'PlanText', 'ChoiceCard', 'ChoiceText',
             'TileElapsed', 'TileData', 'TileSpeed', 'TileSign',
             'NowText', 'NowBar', 'HintText', 'FixCard', 'FixHead', 'FixIntro', 'FixList', 'FixNote', 'FixBtn',
             'CausesPanel', 'FindingsPanel', 'LogExpander', 'LogBox',
@@ -285,10 +285,12 @@ class GuiXaml {
           <StackPanel Grid.Column="2">
             <Border x:Name="InstallCard" Style="{StaticResource Card}" Margin="0,0,0,12">
               <StackPanel>
-                <TextBlock Text="What to install" Style="{StaticResource H2}"/>
-                <TextBlock Text="Product" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                <ComboBox x:Name="ProductBox" Padding="8,6"/>
-                <TextBlock x:Name="ProductNote" Style="{StaticResource Small}" Margin="0,3,0,12"/>
+                <TextBlock x:Name="InstallHead" Text="What to install" Style="{StaticResource H2}"/>
+                <StackPanel x:Name="ProductRow">
+                  <TextBlock Text="Product" Style="{StaticResource Small}" Margin="0,0,0,3"/>
+                  <ComboBox x:Name="ProductBox" Padding="8,6"/>
+                  <TextBlock x:Name="ProductNote" Style="{StaticResource Small}" Margin="0,3,0,12"/>
+                </StackPanel>
                 <Grid Margin="0,0,0,4">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -302,27 +304,31 @@ class GuiXaml {
                   </StackPanel>
                 </Grid>
                 <WrapPanel x:Name="AppsPanel"/>
-                <TextBlock Text="Extra products (they need their own licence)" Style="{StaticResource Small}" Margin="0,10,0,3"/>
-                <WrapPanel>
-                  <CheckBox x:Name="AddVisio" Content="Visio" Margin="0,2,18,2"/>
-                  <CheckBox x:Name="AddProject" Content="Project" Margin="0,2,18,2"/>
-                </WrapPanel>
-                <Grid Margin="0,12,0,0">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="12"/>
-                    <ColumnDefinition Width="*"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel>
-                    <TextBlock Text="Language" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                    <ComboBox x:Name="LangBox" IsEditable="True" Padding="8,6"/>
-                  </StackPanel>
-                  <StackPanel Grid.Column="2">
-                    <TextBlock Text="Version" Style="{StaticResource Small}" Margin="0,0,0,3"/>
-                    <ComboBox x:Name="ArchBox" Padding="8,6"/>
-                  </StackPanel>
-                </Grid>
-                <TextBlock Text="Most people keep Same as Windows. For another language, pick it or type its code, such as fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <StackPanel x:Name="ExtrasRow">
+                  <TextBlock Text="Extra products (they need their own licence)" Style="{StaticResource Small}" Margin="0,10,0,3"/>
+                  <WrapPanel>
+                    <CheckBox x:Name="AddVisio" Content="Visio" Margin="0,2,18,2"/>
+                    <CheckBox x:Name="AddProject" Content="Project" Margin="0,2,18,2"/>
+                  </WrapPanel>
+                </StackPanel>
+                <StackPanel x:Name="LangRow">
+                  <Grid Margin="0,12,0,0">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="12"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                      <TextBlock Text="Language" Style="{StaticResource Small}" Margin="0,0,0,3"/>
+                      <ComboBox x:Name="LangBox" IsEditable="True" Padding="8,6"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Text="Version" Style="{StaticResource Small}" Margin="0,0,0,3"/>
+                      <ComboBox x:Name="ArchBox" Padding="8,6"/>
+                    </StackPanel>
+                  </Grid>
+                  <TextBlock Text="Most people keep Same as Windows. For another language, pick it or type its code, such as fr-fr." Style="{StaticResource Small}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
               </StackPanel>
             </Border>
 
@@ -336,7 +342,7 @@ class GuiXaml {
                   <CheckBox x:Name="OptNoEscalate" Content="Do not remove stubborn leftovers by hand (official removal only)" Margin="0,0,0,6"/>
                   <CheckBox x:Name="OptSilent" Content="Hide Microsoft's own setup window while installing" Margin="0,0,0,6"/>
                   <StackPanel x:Name="TemplatePanel" Margin="0,4,0,0">
-                    <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue picks a version that supports its formulas" Style="{StaticResource Small}" Margin="0,0,0,3" TextWrapping="Wrap"/>
+                    <TextBlock Text="An Excel file this PC must open (optional): OfficeRescue makes sure the Office it installs can use the file's formulas, and stops before changing anything if it cannot" Style="{StaticResource Small}" Margin="0,0,0,3" TextWrapping="Wrap"/>
                     <Grid>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -420,6 +426,12 @@ class GuiXaml {
               <StackPanel>
                 <TextBlock Text="This run" Style="{StaticResource H2}"/>
                 <TextBlock x:Name="PlanText" Style="{StaticResource Small}"/>
+              </StackPanel>
+            </Border>
+            <Border x:Name="ChoiceCard" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,12,0,0">
+              <StackPanel>
+                <TextBlock Text="Your options" Style="{StaticResource H2}"/>
+                <TextBlock x:Name="ChoiceText" Style="{StaticResource Small}"/>
               </StackPanel>
             </Border>
           </StackPanel>

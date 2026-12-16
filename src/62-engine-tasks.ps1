@@ -102,11 +102,18 @@ class Cleaner {
     [Ctx] $Ctx
     [OfficeState] $State
     [OdtManager] $Odt
+    # false while clearing a failed install attempt: that reset is not what the person asked for
+    [bool] $Reporting = $true
 
     Cleaner([Ctx]$ctx, [OfficeState]$state, [OdtManager]$odt) {
         $this.Ctx = $ctx
         $this.State = $state
         $this.Odt = $odt
+    }
+
+    # What an option did, for the "Your options" list; only for the removal the person started.
+    hidden [void] Tell([string]$text) {
+        if ($this.Reporting) { [Ui]::Choice($text) } else { $this.Ctx.Log.Info($text) }
     }
 
     hidden [bool] Traces() {
@@ -133,15 +140,29 @@ class Cleaner {
 
     hidden [void] RestorePoint() {
         $c = $this.Ctx
-        if ($c.DryRun -or $c.NoRestorePoint) { return }
+        if ($c.DryRun) {
+            if ($c.NoRestorePoint) { $this.Tell('Restore point: none would be made, as you chose.') }
+            else { $this.Tell('Restore point: one would be made before Office is removed.') }
+            return
+        }
+        if ($c.NoRestorePoint) { $this.Tell('Restore point: none was made, as you chose.'); return }
         try {
             [Ui]::Step('Creating a System Restore point (skipped by Windows if one was made in the last 24 hours)')
-            Checkpoint-Computer -Description 'OfficeRescue: before Office removal' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
-            $c.Log.Info('restore point created')
+            # Windows skips a second restore point within 24 hours with a warning, not an error
+            $warned = @(Checkpoint-Computer -Description 'OfficeRescue: before Office removal' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+            if ($warned.Count -gt 0) {
+                $c.Log.Warn('restore point skipped by Windows: ' + [string]$warned[0].Message)
+                $this.Tell('Restore point: Windows made none, because it already made one in the last 24 hours. The removal went on.')
+            }
+            else {
+                $c.Log.Info('restore point created')
+                $this.Tell('Restore point: made before Office was removed ("OfficeRescue: before Office removal").')
+            }
         }
         catch {
             $c.Log.Warn('restore point not created: ' + $_.Exception.Message)
             [Ui]::Info('No restore point (System Protection may be off, or one already exists). Continuing.')
+            $this.Tell('Restore point: Windows could not make one (System Protection is probably off). The removal went on.')
         }
     }
 
@@ -221,6 +242,7 @@ class Cleaner {
     # $ask = $false skips the explanation and the confirmation (used for the automatic reset between install attempts).
     [CleanResult] Run([bool]$ask) {
         $c = $this.Ctx
+        $this.Reporting = $ask
         $s = $this.State
         $res = [CleanResult]::new()
         $acts = [System.Collections.Generic.List[string]]::new()
@@ -246,7 +268,7 @@ class Cleaner {
         }
         # so that "Choose for me" can install the same product again, also after a restart
         if (-not $c.DryRun) { [OwnedOffice]::Remember($c.WorkDir, $s.C2RProducts) }
-        $this.RestorePoint()
+        if ($ask) { $this.RestorePoint() }
         if (-not $c.DryRun) { [ProcUtil]::Kill([ProcUtil]::AppNames()); Start-Sleep -Seconds 2 }
 
         # step 1: Office Deployment Tool "Remove All"
@@ -297,26 +319,38 @@ class Cleaner {
             if ($still) { [Ui]::Warn('The official tools left traces behind, so the documented manual removal runs next.') }
             [EventBus]::Phase('clean', 'note', 'Step 3 of 3: removing what is left by hand')
             $this.Manual($acts)
-            if (-not $c.DryRun) { $still = $this.Traces() }
+            if ($c.DryRun) { $this.Tell('Leftovers: anything Microsoft''s tools leave behind would be removed by hand (copies of the registry keys are saved first).') }
+            else {
+                $still = $this.Traces()
+                if ($still) { $this.Tell('Leftovers: Microsoft''s tools left some behind. OfficeRescue removed what it could by hand, but some remain (listed in the details).') }
+                else { $this.Tell('Leftovers: Microsoft''s tools left some behind, so OfficeRescue removed them by hand. Copies of the registry keys were saved first.') }
+            }
         }
         elseif ($still -and -not $c.DryRun) {
-            [Ui]::Warn('Some Office traces remain. Restart the PC and run -Mode Clean again, or add -Aggressive for the manual removal (step 3).')
+            $tip = 'Restart the PC and run -Mode Clean again, or add -Aggressive for the manual removal (step 3).'
+            if ([EventBus]::Enabled) { $tip = 'Restart Windows and run it again, or untick "Do not remove stubborn leftovers by hand" so that OfficeRescue removes them.' }
+            [Ui]::Warn('Some Office traces remain. ' + $tip)
+            $this.Tell('Leftovers: Microsoft''s tools left some behind. They were not removed by hand (Microsoft''s own tools only).')
         }
+        elseif ($c.DryRun) { $this.Tell('Leftovers: only Microsoft''s own tools would be used. Anything they leave behind would stay.') }
+        elseif (-not $c.Cancelled()) { $this.Tell('Leftovers: none. Microsoft''s own tools removed everything.') }
 
         $res.Actions = $acts.ToArray()
-        if (-not $c.DryRun) {
-            $s.Refresh()
-            $res.Clean = (-not $s.HasOffice())
-            $res.Remaining = $s.Describe()
-            $res.NeedsReboot = $this.RebootPending()
-            if ($res.Clean) { [Ui]::Ok('Clean slate: no Office traces left.') }
-            else {
-                [Ui]::Warn('Still present:')
-                foreach ($l in $res.Remaining) { [Ui]::Info($l) }
-            }
-            if ($res.NeedsReboot) { [Ui]::Warn('A restart is pending. Restart Windows before installing.') }
+        if ($c.DryRun) {
+            $res.Clean = $true
+            [EventBus]::Phase('clean', 'skip', 'Preview: nothing was removed')
+            return $res
         }
-        else { $res.Clean = $true }
+        $s.Refresh()
+        $res.Clean = (-not $s.HasOffice())
+        $res.Remaining = $s.Describe()
+        $res.NeedsReboot = $this.RebootPending()
+        if ($res.Clean) { [Ui]::Ok('Clean slate: no Office traces left.') }
+        else {
+            [Ui]::Warn('Still present:')
+            foreach ($l in $res.Remaining) { [Ui]::Info($l) }
+        }
+        if ($res.NeedsReboot) { [Ui]::Warn('A restart is pending. Restart Windows before installing.') }
         $note = 'Done'
         if (-not $res.Clean) { $note = 'Some traces remain' }
         $st = 'ok'
@@ -553,12 +587,17 @@ class Installer {
         $xml = $plan.BuildInstallXml()
         $cfg = $this.Odt.WriteConfig('install.xml', $xml)
         $c.Log.Info('install configuration:' + [Environment]::NewLine + $xml)
+        if ($c.Silent) {
+            if ($c.DryRun) { [Ui]::Choice('Microsoft''s setup window: it would be hidden, as you chose.') }
+            else { [Ui]::Choice('Microsoft''s setup window: hidden, as you chose. OfficeRescue shows the progress instead.') }
+        }
         if ($c.DryRun) {
             [Ui]::Info('[dry-run] configuration that would be used:')
             foreach ($line in $xml.Split([char]10)) { [Ui]::Info($line.TrimEnd()) }
             [Ui]::Info('[dry-run] would run: setup.exe /download install.xml, then setup.exe /configure install.xml')
-            [EventBus]::Phase('download', 'skip', 'Dry run')
-            [EventBus]::Phase('install', 'skip', 'Dry run')
+            if ($c.KeepSource) { [Ui]::Choice('Downloaded Office files: they would be kept after the install, in ' + $plan.SourcePath + ', as you chose.') }
+            [EventBus]::Phase('download', 'skip', 'Preview: nothing was downloaded')
+            [EventBus]::Phase('install', 'skip', 'Preview: nothing was installed')
             $r.Ok = $true
             $r.Message = 'dry run only, nothing was installed'
             return $r
@@ -641,8 +680,12 @@ class Installer {
     # Removes the multi-gigabyte download once the install is verified.
     [void] Cleanup() {
         $c = $this.Ctx
-        if ($c.DryRun -or $c.KeepSource) { return }
+        if ($c.DryRun) { return }
         $src = [EnvUtil]::Join($c.WorkDir, 'Source')
+        if ($c.KeepSource) {
+            if ([System.IO.Directory]::Exists($src)) { [Ui]::Choice('Downloaded Office files: kept in ' + $src + ', as you chose.') }
+            return
+        }
         if ([System.IO.Directory]::Exists($src)) {
             if ([FsClean]::DeleteDir($src, $c)) { [Ui]::Info('Removed the downloaded installation files.') }
         }

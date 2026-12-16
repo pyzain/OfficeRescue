@@ -21,6 +21,8 @@ class LaunchOptions {
     [string] $AutoProduct = 'M365-Home'
     [string] $AutoSource = ''
     [string[]] $Installed = @()
+    # whether Office is on this PC (the window looks before each choice; assumed when unknown)
+    [bool] $OfficeHere = $true
     [string[]] $OpenApps = @()
 
     [string] Headline() {
@@ -42,6 +44,34 @@ class LaunchOptions {
         if ($this.IsDemo() -or $this.DryRun) { return $false }
         return (@('Auto', 'Clean', 'Install', 'Repair') -contains $this.Action)
     }
+
+    # One plain line on what the chosen action means for the Office on this PC ('' when there is nothing to say).
+    [string] OfficeNote() {
+        if ($this.IsDemo()) { return '' }
+        switch ($this.Action) {
+            'Auto' {
+                if ($this.OfficeHere) { return 'Office is installed on this PC. Fix Office for me removes it and installs it again, so use it when Office is broken.' }
+                return 'No Office was found on this PC, so Fix Office for me simply installs it.'
+            }
+            'Install' {
+                if ($this.OfficeHere) { return 'Office is already installed on this PC. Install Office adds the apps you choose. If Office is broken, choose Step 2: Fix Office for me instead.' }
+            }
+            'Verify' {
+                if (-not $this.OfficeHere) { return 'No Office was found on this PC, so there is nothing to check. Choose Step 2: Fix Office for me to install it.' }
+            }
+            'Clean' {
+                if (-not $this.OfficeHere) { return 'No installed Office was found. Remove Office still clears what is left of an old Office, if anything is.' }
+            }
+        }
+        return ''
+    }
+
+    # Whether the action can do anything on this PC: checking an Office that is not there cannot.
+    [bool] Possible() { return -not ($this.Action -eq 'Verify' -and -not $this.OfficeHere -and -not $this.IsDemo()) }
+
+    # Whether that line deserves a second look (an installed Office would be replaced or added to, or
+    # nothing can be done) rather than being plain information.
+    [bool] OfficeCaution() { return ((@('Auto', 'Install') -contains $this.Action) -and $this.OfficeHere) -or (-not $this.Possible()) }
 
     # The "More options" that do something for an action. The window shows only these.
     #   Preview: -DryRun                 Keep: -KeepSource (the download is removed after the install)
@@ -178,7 +208,9 @@ class LaunchOptions {
         $n = 1
         if ($this.Action -eq 'Auto') { $lines.Add('  ' + [string]$n + '. Check this PC, and fix small problems that would stop an install (switched-off services, the clock, network settings)'); $n++ }
         if ($this.Action -eq 'Auto' -or $this.Action -eq 'Clean') {
-            $lines.Add('  ' + [string]$n + '. Remove the Microsoft Office that is on this PC (your documents are not touched)'); $n++
+            if ($this.OfficeHere) { $lines.Add('  ' + [string]$n + '. Remove the Microsoft Office that is on this PC (your documents are not touched)') }
+            else { $lines.Add('  ' + [string]$n + '. Clear what is left of an old Office, if anything is (no installed Office was found)') }
+            $n++
         }
         if ($this.Action -eq 'Auto' -or $this.Action -eq 'Install') {
             $lines.Add('  ' + [string]$n + '. Download and install ' + $this.ProductLabel() + ': ' + $this.AppsLabel()); $n++
@@ -495,6 +527,8 @@ class GuiController {
         $m.Title = $o.Headline()
         $m.Action = $o.Action
         $m.Demo = $o.IsDemo()
+        $m.Preview = ($o.DryRun -and -not $o.IsDemo())
+        if ($m.Preview) { $m.Title = 'Preview: ' + $m.Title }
         $m.Elevated = $this.Ctx.IsAdmin
         $m.StartedAt = $now
         $m.LastEventAt = $now

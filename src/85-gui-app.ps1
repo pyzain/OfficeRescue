@@ -182,6 +182,8 @@ class GuiCheck {
                 $this.Expect($m.Outcome -eq 'ok', 'outcome is "ok"', ('outcome was ' + $m.Outcome))
                 $this.Expect($view.N['BackBtn'].Visibility -eq 'Visible', 'the Back button is shown', 'not visible')
                 $this.Expect($view.N['AgainBtn'].Visibility -ne 'Visible', 'no "Try again" after success', 'it is visible')
+                $this.Expect($view.N['ChoiceCard'].Visibility -eq 'Visible', 'what the options did is shown under "Your options"', 'not visible')
+                $this.Expect(([string]$view.N['ChoiceText'].Text) -like '*Restore point*', '...including the restore point', ([string]$view.N['ChoiceText'].Text))
             }
             'Quiet' {
                 $this.Expect($m.Outcome -eq 'failed', 'outcome is "failed"', ('outcome was ' + $m.Outcome))
@@ -272,7 +274,26 @@ class GuiCheck {
             $view.SyncHome()
             $cleanOpts = ($view.N['OptNoEscalate'].Visibility -eq 'Visible') -and ($view.N['OptNoRestore'].Visibility -eq 'Visible') -and ($view.N['OptKeep'].Visibility -ne 'Visible') -and ($view.N['TemplatePanel'].Visibility -ne 'Visible')
             $this.Expect($cleanOpts, 'Remove Office shows only its own options', 'wrong options are visible')
+
+            # the start page reacts to whether Office is on this PC
+            $view.OfficeHere = $false
+            $view.N['ActVerify'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect(($view.N['InstallCard'].Visibility -ne 'Visible') -and (-not $view.N['StartBtn'].IsEnabled), 'no Office: "Check and repair my Office" cannot start', 'it can')
+            $this.Expect(([string]$view.N['HomeStatus'].Text) -like '*No Office was found*', '...and says to install it first', ([string]$view.N['HomeStatus'].Text))
+            $view.N['ActAuto'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect(([string]$view.N['HomeStatus'].Text) -like '*simply installs it*', 'no Office: Fix Office for me says it simply installs it', ([string]$view.N['HomeStatus'].Text))
+            $view.OfficeHere = $true
+            $view.N['ActVerify'].IsChecked = $true
+            $view.SyncHome()
+            $appsOnly = ($view.N['InstallCard'].Visibility -eq 'Visible') -and ([string]$view.N['InstallHead'].Text -eq 'Apps to check') -and ($view.N['ProductRow'].Visibility -ne 'Visible') -and ($view.N['LangRow'].Visibility -ne 'Visible')
+            $this.Expect($appsOnly, 'with Office: "Check and repair my Office" shows only the apps to check', 'other rows are visible')
+            $view.N['ActInstall'].IsChecked = $true
+            $view.SyncHome()
+            $this.Expect(([string]$view.N['InstallHead'].Text -eq 'What to install') -and ($view.N['ProductRow'].Visibility -eq 'Visible'), '...and Install Office shows the whole card again', 'rows are missing')
             $view.N['ActDiagnose'].IsChecked = $true
+            $view.SenseOffice()
             $view.SyncHome()
 
             $ico = [ShortcutMaker]::EnsureIcon()

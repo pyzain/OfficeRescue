@@ -198,6 +198,11 @@ class RunModel {
     [string] $Title = ''
     [string] $Action = ''
     [bool] $Demo = $false
+    # "Preview only": the engine looked at this PC but changed nothing
+    [bool] $Preview = $false
+    # what the person's options did in this run ("choice" events), in the order they came
+    [System.Collections.Generic.List[string]] $Choices
+    [bool] $DirtyChoices = $false
     [bool] $Elevated = $false
     [bool] $Finished = $false
     [bool] $Ok = $false
@@ -277,6 +282,7 @@ class RunModel {
         $this.Log = [System.Collections.Generic.List[LogRow]]::new()
         $this.Offers = [System.Collections.Generic.List[OfferRow]]::new()
         $this.Fixes = [System.Collections.Generic.List[FixRow]]::new()
+        $this.Choices = [System.Collections.Generic.List[string]]::new()
     }
 
     hidden [void] Touch() { $this.Version = $this.Version + 1 }
@@ -533,6 +539,10 @@ class RunModel {
             'finding' { $this.OnFinding($e) }
             'offer' { $this.OnOffer($e) }
             'fixed' { $this.OnFixed($e) }
+            'choice' {
+                $t = [EventData]::Text($e, 'text')
+                if ($t.Length -gt 0 -and -not $this.Choices.Contains($t)) { $this.Choices.Add($t); $this.DirtyChoices = $true }
+            }
             'health' {
                 $this.OfficeHealth = [EventData]::Text($e, 'office')
                 $this.DirtyOffers = $true
@@ -760,7 +770,7 @@ class RunModel {
 
     # The action the person should take after this run: 'Auto' (Fix Office for me), 'Install', or ''.
     [string] NextAction() {
-        if (-not $this.Finished -or $this.Demo) { return '' }
+        if (-not $this.Finished -or $this.Demo -or $this.Preview) { return '' }
         if ($this.Outcome -eq 'cancelled' -or $this.Outcome -eq 'crashed') { return '' }
         if ($this.Action -eq 'Clean' -and (@('ok', 'restart') -contains $this.Outcome)) { return 'Install' }
         if ($this.Action -eq 'Auto' -and $this.Outcome -eq 'restart') {
@@ -784,6 +794,11 @@ class RunModel {
         }
         $tick = 'Tick what you want fixed above and press "Fix the ticked problems". Nothing changes until you do.'
         if ($this.Demo -and $this.NeedsRestart() -and $this.Fixes.Count -gt 0) { return 'In a real run, Windows would now restart to finish the repairs. This was a demo: nothing on this PC was changed.' }
+        if ($this.Preview -and @('ok', 'failed') -contains $this.Outcome) {
+            $real = 'This was only a preview: nothing on this PC was changed. To do it for real, untick "Preview only" under More options and press the button again.'
+            if ($this.Outcome -eq 'failed') { $real = 'This was only a preview, and a real run would stop here too. Nothing on this PC was changed.' }
+            return $real
+        }
         $next = $this.NextAction()
         if ($this.Action -eq 'Repair') {
             if ($this.Outcome -eq 'restart' -or ($this.Outcome -eq 'ok' -and $this.NeedsRestart())) {
@@ -831,6 +846,7 @@ class RunModel {
         foreach ($f in $this.Findings) { $lines.Add('[' + $f.Severity + '] ' + $f.Title) }
         foreach ($x in $this.Fixes) { $lines.Add('[' + $x.Label() + '] ' + $x.Title + ': ' + $x.Message) }
         foreach ($o in $this.Offers) { $lines.Add('Can fix: ' + $o.Title) }
+        foreach ($c in $this.Choices) { $lines.Add('Your options: ' + $c) }
         if ($this.ReportTxt.Length -gt 0) { $lines.Add('Report: ' + $this.ReportTxt) }
         return ($lines.ToArray() -join [Environment]::NewLine)
     }
